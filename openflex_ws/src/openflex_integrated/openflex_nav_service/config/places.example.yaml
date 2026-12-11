@@ -1,0 +1,27 @@
+# 命名地点表（示例）
+#
+# map_frame 必须与 Nav2 地图坐标系一致。
+# 每个地点需要 x / y / yaw（弧度）和可选的 tolerance（到达容差，单位米）。
+# aliases 是语音可能说的其他说法。
+#
+# 现场标定示例（用 RViz 的 Nav2 Goal 选点，读取 map 坐标和朝向）：
+#
+# map_frame: map
+# places:
+#   entrance:
+#     name: 门口
+#     aliases: [大门, 入口]
+#     x: 1.20
+#     y: 0.30
+#     yaw: 0.0
+#     tolerance: 0.30
+#   meeting_room:
+#     name: 会议室
+#     aliases: [开会的地方]
+#     x: 4.50
+#     y: 1.80
+#     yaw: 1.57
+#     tolerance: 0.40
+
+map_frame: map
+places: {}

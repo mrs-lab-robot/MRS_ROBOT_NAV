@@ -1,0 +1,19 @@
+# ROS 构建产物
+build/
+install/
+log/
+.runtime/
+__pycache__/
+*.py[cod]
+
+# 本地运行数据和大文件（按需从机器人复制）
+*.db
+*.bag
+*.bag2
+*.mcap
+*.db3
+maps/**/map_cli_02.db
+
+# 编辑器
+.vscode/
+.idea/

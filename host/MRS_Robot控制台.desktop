@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=MRS Robot 控制台
+Comment=OpenFlex 机器人控制面板
+Exec=/bin/bash -lc "exec /home/1024201092WYH/openflex_all/openflex_ws/src/openflex_integrated/openflex_gui/scripts/start_mrs_gui.sh"
+Icon=/home/1024201092WYH/openflex_all/openflex_ws/src/openflex_integrated/openflex_gui/openflex_gui/mrs_robot_logo.png
+Path=/home/1024201092WYH/openflex_all/openflex_ws
+Terminal=false
+Categories=Utility;
+StartupNotify=true
