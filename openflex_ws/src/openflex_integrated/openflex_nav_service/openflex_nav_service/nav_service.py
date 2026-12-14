@@ -382,11 +382,13 @@ def main(args=None) -> None:
         if server is not None:
             server.shutdown()
             server.server_close()
-        if path is not None:
-            try:
-                path.unlink()
-            except OSError:
-                pass
+            # 只有成功创建 server 的实例才清理 socket；否则第二个实例启动
+            # 失败时会误删第一个实例正在使用的 socket。
+            if path is not None:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
         if node is not None:
             node.destroy_node()
         if rclpy.ok():
