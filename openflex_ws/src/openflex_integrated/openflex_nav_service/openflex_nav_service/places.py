@@ -15,6 +15,7 @@ class Place:
     y: float
     yaw: float
     tolerance: float = 0.30
+    description: str = ""
 
 
 class PlaceBook:
@@ -69,12 +70,14 @@ class PlaceBook:
             if not all(math.isfinite(v) for v in (x, y, yaw, tolerance)):
                 continue
             name = str(item.get("name") or key)
+            description = str(item.get("description") or "").strip()
             raw_aliases = item.get("aliases") or []
             aliases = tuple(
                 str(alias).strip() for alias in raw_aliases
                 if str(alias).strip()
             )
-            place = Place(str(key), name, aliases, x, y, yaw, max(0.05, tolerance))
+            place = Place(str(key), name, aliases, x, y, yaw,
+                          max(0.05, tolerance), description)
             self.places[place.key] = place
             for alias in (place.key, place.name, *place.aliases):
                 for variant in (alias, alias.replace(" ", "")):
@@ -106,6 +109,7 @@ class PlaceBook:
                 "y": place.y,
                 "yaw": place.yaw,
                 "tolerance": place.tolerance,
+                "description": place.description,
             }
             for place in self.places.values()
         ]

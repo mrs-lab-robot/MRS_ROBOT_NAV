@@ -1,6 +1,7 @@
 map_frame: map
 places:
   "起点":
+    description: "实验室入口附近的初始位置"
     name: "起点"
     aliases: ["出发位置", "初始位置", "出发点"]
     x: 0.086
@@ -8,6 +9,7 @@ places:
     yaw: -1.686
     tolerance: 0.30
   "门口":
+    description: "实验室出入口"
     name: "门口"
     aliases: ["出口", "大门", "门口那边"]
     x: 4.061
@@ -15,6 +17,7 @@ places:
     yaw: 1.611
     tolerance: 0.30
   "工作台":
+    description: "机械臂调试和操作区"
     name: "工作台"
     aliases: ["操作台", "实验台", "工作桌"]
     x: 6.936
@@ -22,6 +25,7 @@ places:
     yaw: 0.053
     tolerance: 0.30
   "师兄工位":
+    description: "师兄的办公位"
     name: "师兄工位"
     aliases: ["师兄的位置", "师兄那里"]
     x: 5.636
