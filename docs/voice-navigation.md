@@ -12,13 +12,13 @@
 # 2. 导航栈
 source /opt/ros/humble/setup.bash
 source ~/openflex_all/openflex_ws/install/setup.bash
-source ~/MRS_ROBOT_NAV/openflex_rtabmap_ws/install/setup.bash
+source ~/openflex_all/MRS_ROBOT_NAV/openflex_rtabmap_ws/install/setup.bash
 ros2 launch openflex_rtabmap navigation.launch.py \
   map_id:=map_cli_02 maps_root:=$HOME/openflex_all/openflex_maps
 
 # 3. 导航服务
-source ~/MRS_ROBOT_NAV/openflex_ws/install/setup.bash
-~/MRS_ROBOT_NAV/scripts/start_nav.sh
+source ~/openflex_all/MRS_ROBOT_NAV/openflex_ws/install/setup.bash
+~/openflex_all/MRS_ROBOT_NAV/scripts/start_nav.sh
 
 # 4. 语音入口
 ~/openflex_all/MRS_ROBOT_voice/start_voice.sh
@@ -27,7 +27,7 @@ source ~/MRS_ROBOT_NAV/openflex_ws/install/setup.bash
 确认导航服务：
 
 ```bash
-~/MRS_ROBOT_NAV/scripts/check_nav.sh
+~/openflex_all/MRS_ROBOT_NAV/scripts/check_nav.sh
 ```
 
 `/status` 中 `ready=true` 才能接受导航任务；Nav2 未启动时服务仍会运行，
@@ -84,7 +84,7 @@ source ~/MRS_ROBOT_NAV/openflex_ws/install/setup.bash
 ## 地点安全检查
 
 ```bash
-cd ~/MRS_ROBOT_NAV
+cd ~/openflex_all/MRS_ROBOT_NAV
 python3 tools/check_places.py --suggest
 ```
 

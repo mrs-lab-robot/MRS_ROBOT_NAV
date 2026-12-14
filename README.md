@@ -4,6 +4,10 @@
 `mrs-lab-robot/MRS_ROBOT` 的 `future/nav` 分支（迁移时提交 `5551660`）
 整体迁出，避免导航改动与主仓的整机控制、VR、语音分支互相污染。
 
+- 仓库位置：`~/openflex_all/MRS_ROBOT_NAV`
+- 同级语音仓：`~/openflex_all/MRS_ROBOT_voice`
+- 远程仓库：`git@github.com:mrs-lab-robot/MRS_ROBOT_NAV.git`（`main` 已推送）
+
 主仓 `main`、`future/vr/model_alignment` 等其他分支未做改动；`future/nav`
 分支保留为历史存档，后续导航开发统一在本仓库进行。
 
@@ -56,7 +60,7 @@ pip3 install --user "setuptools<80" "packaging>=24"
 单独构建本仓库：
 
 ```bash
-cd ~/MRS_ROBOT_NAV
+cd ~/openflex_all/MRS_ROBOT_NAV
 ./scripts/build.sh            # 只构建导航服务
 ./scripts/build.sh --all      # 同时构建 RTAB-Map 导航栈
 ```
@@ -77,7 +81,7 @@ source ~/openflex_all/openflex_ws/install/setup.bash
 ```bash
 source /opt/ros/humble/setup.bash
 source ~/openflex_all/openflex_ws/install/setup.bash
-source ~/MRS_ROBOT_NAV/openflex_rtabmap_ws/install/setup.bash
+source ~/openflex_all/MRS_ROBOT_NAV/openflex_rtabmap_ws/install/setup.bash
 
 ros2 launch openflex_rtabmap navigation.launch.py \
   map_id:=map_cli_02 \
@@ -90,15 +94,15 @@ ros2 launch openflex_rtabmap navigation.launch.py \
 
 ```bash
 cp ~/openflex_all/openflex_maps/map_cli_02/map_cli_02.db \
-   ~/MRS_ROBOT_NAV/maps/map_cli_02/
+   ~/openflex_all/MRS_ROBOT_NAV/maps/map_cli_02/
 ros2 launch openflex_rtabmap navigation.launch.py \
-  map_id:=map_cli_02 maps_root:=$HOME/MRS_ROBOT_NAV/maps
+  map_id:=map_cli_02 maps_root:=$HOME/openflex_all/MRS_ROBOT_NAV/maps
 ```
 
 ### 3. 导航任务服务
 
 ```bash
-cd ~/MRS_ROBOT_NAV
+cd ~/openflex_all/MRS_ROBOT_NAV
 ./scripts/start_nav.sh
 ```
 
@@ -109,10 +113,10 @@ cd ~/MRS_ROBOT_NAV
 ```bash
 source /opt/ros/humble/setup.bash
 source ~/openflex_all/openflex_ws/install/setup.bash
-source ~/MRS_ROBOT_NAV/openflex_ws/install/setup.bash
+source ~/openflex_all/MRS_ROBOT_NAV/openflex_ws/install/setup.bash
 
 ros2 launch openflex_nav_service nav_service.launch.py \
-  places_file:=$HOME/MRS_ROBOT_NAV/openflex_ws/src/openflex_integrated/openflex_nav_service/config/places.yaml
+  places_file:=$HOME/openflex_all/MRS_ROBOT_NAV/openflex_ws/src/openflex_integrated/openflex_nav_service/config/places.yaml
 ```
 
 检查服务和地点表：
@@ -159,7 +163,7 @@ POST /cancel   {"request_id": "..."}
 `Goal is occupied` 并自动改到最近自由点。检查实际距离：
 
 ```bash
-cd ~/MRS_ROBOT_NAV
+cd ~/openflex_all/MRS_ROBOT_NAV
 python3 tools/check_places.py --suggest
 ```
 
@@ -208,14 +212,21 @@ chmod +x "$HOME/Desktop/MRS_Robot控制台.desktop"
 ## 分支与远程仓库
 
 - 本仓库默认分支：`main`
+- 仓库位置：`~/openflex_all/MRS_ROBOT_NAV`
+- 远程仓库：`git@github.com:mrs-lab-robot/MRS_ROBOT_NAV.git`
 - 迁移来源：`mrs-lab-robot/MRS_ROBOT` → `future/nav` → `5551660`
-- 远程仓库尚未创建。创建 GitHub 空仓库后执行：
+- RTAB-Map 源码来源：原独立仓 `~/openflex_rtabmap_ws` → `8d353bc`（原仓已删除）
+
+日常同步：
 
 ```bash
-cd ~/MRS_ROBOT_NAV
-git remote add origin git@github.com:mrs-lab-robot/MRS_ROBOT_NAV.git
-git push -u origin main
+cd ~/openflex_all/MRS_ROBOT_NAV
+git pull --ff-only
+git push origin main
 ```
+
+WYH 机器直连 GitHub 22 端口不稳定时，可让 SSH 走 443 端口或经可访问
+GitHub 的机器中转；仓库本身已配置 `origin`。
 
 ## 安全边界
 

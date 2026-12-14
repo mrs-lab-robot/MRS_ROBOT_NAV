@@ -18,7 +18,7 @@ map_cli_02/
 
 ```bash
 cp ~/openflex_all/openflex_maps/map_cli_02/map_cli_02.db \
-   ~/MRS_ROBOT_NAV/maps/map_cli_02/
+   ~/openflex_all/MRS_ROBOT_NAV/maps/map_cli_02/
 ```
 
 或者直接让导航栈使用机器人原地图目录：
