@@ -13,9 +13,11 @@ from launch_ros.actions import Node
 def generate_launch_description():
     default_socket = os.path.join(
         os.path.expanduser("~"), "openflex_all", ".runtime", "nav-service.sock")
-    default_places = os.path.join(
-        get_package_share_directory("openflex_nav_service"),
-        "config", "places.example.yaml")
+    share_dir = get_package_share_directory("openflex_nav_service")
+    places_yaml = os.path.join(share_dir, "config", "places.yaml")
+    default_places = (
+        places_yaml if os.path.isfile(places_yaml)
+        else os.path.join(share_dir, "config", "places.example.yaml"))
     return LaunchDescription([
         DeclareLaunchArgument(
             "socket_path", default_value=default_socket,

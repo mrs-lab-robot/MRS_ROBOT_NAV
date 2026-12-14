@@ -18,11 +18,15 @@ maps/map_cli_02/
     现场地图的 2D 导出、LIDAR 点云、places.yaml 和建图记录
     map_cli_02.db 约 95 MB，未纳入 Git；使用前从机器人原位置复制
 tools/
-    浏览器地图标点工具 map_cli_02_marking.html 和地图预览图
+    浏览器地图标点工具、地图预览图和地点安全距离检查 check_places.py
+scripts/
+    build.sh / start_nav.sh / check_nav.sh
 host/
     主仓 GUI 的桌面启动脚本、.desktop 文件和 CAN 免密 helper 参考版本
 docs/navigation-roadmap.md
     导航阶段任务规划
+docs/voice-navigation.md
+    语音导航启动顺序、指令、异常分支和联调清单
 ```
 
 ## 环境依赖
@@ -39,16 +43,19 @@ source /opt/ros/humble/setup.bash
 source ~/openflex_all/openflex_ws/install/setup.bash
 ```
 
-单独构建本仓库（按需）：
+`colcon` 的 Python 包构建要求 `setuptools<80`。如果出现
+`option --uninstall not recognized` 或 `canonicalize_version()` 报错，执行：
 
 ```bash
-cd ~/MRS_ROBOT_NAV/openflex_rtabmap_ws
-colcon build --packages-select openflex_rtabmap
-source install/setup.bash
+pip3 install --user "setuptools<80" "packaging>=24"
+```
 
-cd ~/MRS_ROBOT_NAV/openflex_ws
-colcon build --packages-select openflex_nav_service
-source install/setup.bash
+单独构建本仓库：
+
+```bash
+cd ~/MRS_ROBOT_NAV
+./scripts/build.sh            # 只构建导航服务
+./scripts/build.sh --all      # 同时构建 RTAB-Map 导航栈
 ```
 
 ## 启动顺序
@@ -88,12 +95,27 @@ ros2 launch openflex_rtabmap navigation.launch.py \
 ### 3. 导航任务服务
 
 ```bash
+cd ~/MRS_ROBOT_NAV
+./scripts/start_nav.sh
+```
+
+`start_nav.sh` 会自动加载主仓和本仓环境，默认使用包内
+`config/places.yaml` 和 `~/openflex_all/.runtime/nav-service.sock`。
+也可以手动启动：
+
+```bash
 source /opt/ros/humble/setup.bash
 source ~/openflex_all/openflex_ws/install/setup.bash
 source ~/MRS_ROBOT_NAV/openflex_ws/install/setup.bash
 
 ros2 launch openflex_nav_service nav_service.launch.py \
   places_file:=$HOME/MRS_ROBOT_NAV/openflex_ws/src/openflex_integrated/openflex_nav_service/config/places.yaml
+```
+
+检查服务和地点表：
+
+```bash
+./scripts/check_nav.sh
 ```
 
 默认 socket 为 `~/openflex_all/.runtime/nav-service.sock`，与语音仓
@@ -121,23 +143,33 @@ POST /cancel   {"request_id": "..."}
 
 `openflex_nav_service/config/places.yaml` 当前包含：
 
-| 地点 | x | y | yaw |
-| --- | --- | --- | --- |
-| 起点 | 0.086 | 0.435 | -1.686 |
-| 门口 | 4.061 | -3.215 | 1.611 |
-| 工作台 | 6.936 | -1.540 | 0.053 |
-| 师兄工位 | 5.636 | -0.290 | 1.571 |
+| 地点 | 别名 | x | y | yaw |
+| --- | --- | --- | --- | --- |
+| 起点 | 出发位置、初始位置、出发点 | 0.086 | 0.435 | -1.686 |
+| 门口 | 出口、大门、门口那边 | 4.061 | -3.215 | 1.611 |
+| 工作台 | 操作台、实验台、工作桌 | 6.936 | -1.540 | 0.053 |
+| 师兄工位 | 师兄的位置、师兄那里 | 5.636 | -0.290 | 1.571 |
+
+`maps/map_cli_02/places.yaml` 是同一份地点表的地图副本，修改后请同步两处。
 
 门口、工作台等点离障碍/膨胀区较近（约 0.40–0.44 m），Nav2 可能提示
-`Goal is occupied` 并自动改到最近自由点。建议把点向房间内侧移动
-0.3–0.5 m 后重新标定。
+`Goal is occupied` 并自动改到最近自由点。检查实际距离：
+
+```bash
+cd ~/MRS_ROBOT_NAV
+python3 tools/check_places.py --suggest
+```
+
+低于 0.70 m 的点会给出最近的安全坐标，建议向房间内侧移动 0.3–0.5 m 后
+重新标定。
 
 重新标定：
 
 1. 浏览器打开 `tools/map_cli_02_marking.html`，加载
    `maps/map_cli_02/export/map_cli_02.pgm` 和 `.yaml`；
 2. 在自由区域点击取点，导出 `places.yaml`；
-3. 覆盖 `openflex_nav_service/config/places.yaml`；
+3. 覆盖 `openflex_nav_service/config/places.yaml` 和
+   `maps/map_cli_02/places.yaml`；
 4. 导航服务支持地点表热加载，无需重启。
 
 也可以运行包内工具：
@@ -145,6 +177,9 @@ POST /cancel   {"request_id": "..."}
 ```bash
 ros2 run openflex_nav_service mark_places --help
 ```
+
+语音导航的完整联调步骤、指令和异常分支见
+[`docs/voice-navigation.md`](docs/voice-navigation.md)。
 
 ## 主机辅助文件
 

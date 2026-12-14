@@ -2,28 +2,28 @@ map_frame: map
 places:
   "起点":
     name: "起点"
-    aliases: []
+    aliases: ["出发位置", "初始位置", "出发点"]
     x: 0.086
     y: 0.435
     yaw: -1.686
     tolerance: 0.30
   "门口":
     name: "门口"
-    aliases: []
+    aliases: ["出口", "大门", "门口那边"]
     x: 4.061
     y: -3.215
     yaw: 1.611
     tolerance: 0.30
   "工作台":
     name: "工作台"
-    aliases: []
+    aliases: ["操作台", "实验台", "工作桌"]
     x: 6.936
     y: -1.540
     yaw: 0.053
     tolerance: 0.30
   "师兄工位":
     name: "师兄工位"
-    aliases: []
+    aliases: ["师兄的位置", "师兄那里"]
     x: 5.636
     y: -0.290
     yaw: 1.571

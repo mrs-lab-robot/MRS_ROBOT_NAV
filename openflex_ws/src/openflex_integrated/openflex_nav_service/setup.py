@@ -10,6 +10,7 @@ setup(
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml", "README.md"]),
         ("share/" + package_name + "/config", ["config/places.example.yaml"]),
+        ("share/" + package_name + "/config", ["config/places.yaml"]),
         ("share/" + package_name + "/launch", ["launch/nav_service.launch.py"]),
         ("share/" + package_name + "/tools", ["tools/mark_places.py"]),
     ],
