@@ -7,6 +7,9 @@
 主仓 `main`、`future/vr/model_alignment` 等其他分支未做改动；`future/nav`
 分支保留为历史存档，后续导航开发统一在本仓库进行。
 
+`openflex_rtabmap_ws/src/openflex_rtabmap` 的源码同时来自原独立仓
+`~/openflex_rtabmap_ws`（提交 `8d353bc`）；原仓已删除，后续统一使用本仓库。
+
 ## 目录结构
 
 ```text
