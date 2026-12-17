@@ -85,6 +85,24 @@ class NavigationService(Node):
         except Exception as exc:  # noqa: BLE001
             return False, f"定位未就绪：{exc}"
 
+    def _current_pose(self) -> dict | None:
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                self.map_frame, self.base_frame, Time())
+        except Exception:  # noqa: BLE001
+            return None
+        translation = transform.transform.translation
+        rotation = transform.transform.rotation
+        yaw = math.atan2(
+            2.0 * (rotation.w * rotation.z + rotation.x * rotation.y),
+            1.0 - 2.0 * (rotation.y * rotation.y + rotation.z * rotation.z),
+        )
+        return {
+            "x": round(float(translation.x), 3),
+            "y": round(float(translation.y), 3),
+            "yaw": round(float(yaw), 4),
+        }
+
     def _on_localization_state(self, message) -> None:
         self._localization_state = str(message.data or "").strip().lower()
         self._localization_state_at = time.monotonic()
@@ -125,6 +143,7 @@ class NavigationService(Node):
             "detail": detail,
             "localization_state": self._localization_state,
             "localization_ready": loc_ready,
+            "robot_pose": self._current_pose() if tf_ready else None,
             "map_frame": self.map_frame,
             "active_request": task.get("request_id") if task else None,
             "place": task.get("place") if task else None,
