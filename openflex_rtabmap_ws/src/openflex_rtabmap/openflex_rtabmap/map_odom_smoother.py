@@ -166,6 +166,7 @@ class MapOdomSmoother(Node):
         self.bootstrap_active = False
         self.pending_initial_acceptance = False
         self.manual_relocalize_pending = False
+        self.manual_relocalize_target = None
         self.pending_correction_acceptance = False
         self.pending_transform_settled = False
         self.pending_transform_settled_at = None
@@ -242,12 +243,21 @@ class MapOdomSmoother(Node):
             self.odometry_rotation += abs(normalize_angle(current[2] - self.odometry_pose[2]))
         self.odometry_pose = current
 
-    def on_relocalization_request(self, _message):
+    def on_relocalization_request(self, message):
         self.gate.reset()
         self.gate_held_since = None
         self.candidate = None
         self.candidate_count = 0
         self.manual_relocalize_pending = True
+        try:
+            pose = message.pose.pose
+            self.manual_relocalize_target = (
+                float(pose.position.x),
+                float(pose.position.y),
+                yaw_from_quaternion(pose.orientation),
+            )
+        except Exception:  # noqa: BLE001
+            self.manual_relocalize_target = None
 
     def on_global_scan_localization(self, message):
         if message.data == 'accepted':
@@ -327,6 +337,16 @@ class MapOdomSmoother(Node):
                 throttle_duration_sec=2.0)
             return
         now = self.get_clock().now().nanoseconds / 1e9
+        if (self.manual_relocalize_pending and not accepted_match
+                and self.manual_relocalize_target is not None):
+            target = self.manual_relocalize_target
+            position_error = math.hypot(values[0] - target[0], values[1] - target[1])
+            yaw_error = abs(normalize_angle(values[2] - target[2]))
+            if position_error <= 0.6 and yaw_error <= math.radians(15.0):
+                accepted_match = True
+                self.get_logger().info(
+                    'Accepting RTAB-Map estimate from operator /initialpose: '
+                    'x=%.2f y=%.2f yaw=%.2f' % values)
         if self.candidate is None:
             if not accepted_match:
                 return
@@ -380,6 +400,7 @@ class MapOdomSmoother(Node):
         self.candidate_count = 0
         if self.manual_relocalize_pending:
             self.manual_relocalize_pending = False
+            self.manual_relocalize_target = None
             self.estimate_median.clear()
             self.gate_held_since = None
             self.get_logger().info(
