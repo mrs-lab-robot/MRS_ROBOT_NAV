@@ -165,6 +165,7 @@ class MapOdomSmoother(Node):
         self.first_match_received = False
         self.bootstrap_active = False
         self.pending_initial_acceptance = False
+        self.manual_relocalize_pending = False
         self.pending_correction_acceptance = False
         self.pending_transform_settled = False
         self.pending_transform_settled_at = None
@@ -244,6 +245,9 @@ class MapOdomSmoother(Node):
     def on_relocalization_request(self, _message):
         self.gate.reset()
         self.gate_held_since = None
+        self.candidate = None
+        self.candidate_count = 0
+        self.manual_relocalize_pending = True
 
     def on_global_scan_localization(self, message):
         if message.data == 'accepted':
@@ -374,7 +378,14 @@ class MapOdomSmoother(Node):
         estimate = self.candidate
         self.candidate = None
         self.candidate_count = 0
-        if (self.gate_enabled and self.first_match_received and not self.bootstrap_active and
+        if self.manual_relocalize_pending:
+            self.manual_relocalize_pending = False
+            self.estimate_median.clear()
+            self.gate_held_since = None
+            self.get_logger().info(
+                'Accepting RTAB-Map estimate after /initialpose: '
+                'x=%.2f y=%.2f yaw=%.2f' % estimate)
+        elif (self.gate_enabled and self.first_match_received and not self.bootstrap_active and
                 not self.pending_initial_acceptance and self.odometry_pose is not None):
             decision, value = self.gate.observe(
                 now, estimate, self.target, self.odometry_path, self.odometry_rotation)

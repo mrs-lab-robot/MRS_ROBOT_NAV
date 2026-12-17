@@ -19,12 +19,13 @@ from http.server import BaseHTTPRequestHandler
 
 import rclpy
 from action_msgs.msg import GoalStatus
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.time import Time
+from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
 from .places import Place, PlaceBook
@@ -46,6 +47,24 @@ class NavigationService(Node):
         self.max_nav_secs = max(10.0, float(self.get_parameter("max_nav_secs").value))
         self.places = PlaceBook(self.get_parameter("places_file").value, self.map_frame)
 
+        self.declare_parameter("require_localization_state", True)
+        self.declare_parameter("localization_state_topic", "/rtabmap/localization_state")
+        self.declare_parameter("localization_state_timeout", 3.0)
+        self.require_localization_state = bool(
+            self.get_parameter("require_localization_state").value)
+        self.localization_state_timeout = max(
+            0.5, float(self.get_parameter("localization_state_timeout").value))
+        self._localization_state = ""
+        self._localization_state_at = 0.0
+        self.create_subscription(
+            String,
+            str(self.get_parameter("localization_state_topic").value),
+            self._on_localization_state,
+            10,
+        )
+        self.initial_pose_publisher = self.create_publisher(
+            PoseWithCovarianceStamped, "/initialpose", 10)
+
         self.action_client = ActionClient(self, NavigateToPose, "navigate_to_pose")
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -66,25 +85,46 @@ class NavigationService(Node):
         except Exception as exc:  # noqa: BLE001
             return False, f"定位未就绪：{exc}"
 
+    def _on_localization_state(self, message) -> None:
+        self._localization_state = str(message.data or "").strip().lower()
+        self._localization_state_at = time.monotonic()
+
+    def _localization_status(self) -> tuple[bool, str]:
+        if not self.require_localization_state:
+            return True, ""
+        state = self._localization_state
+        age = (time.monotonic() - self._localization_state_at
+               if self._localization_state_at else None)
+        if not state or age is None or age > self.localization_state_timeout:
+            return False, "定位未就绪（等待 RTAB-Map）"
+        if state in {"global", "tracking", "odom_tracking"}:
+            return True, ""
+        return False, f"定位未就绪（RTAB-Map {state}）"
+
     def status(self) -> dict:
         self.places.reload_if_changed()
         server_ready = self.action_client.server_is_ready()
         tf_ready, tf_detail = self._tf_ready()
+        loc_ready, loc_detail = self._localization_status()
         with self.lock:
             task = dict(self.task) if self.task else None
             if task:
                 task.pop("goal_handle", None)
-        ready = server_ready and tf_ready
+        ready = server_ready and tf_ready and loc_ready
         if not server_ready:
             detail = "Nav2 navigate_to_pose 未就绪"
         elif not tf_ready:
             detail = tf_detail
+        elif not loc_ready:
+            detail = loc_detail
         else:
             detail = ""
         return {
             "status": "ready" if ready else "unavailable",
             "ready": ready,
             "detail": detail,
+            "localization_state": self._localization_state,
+            "localization_ready": loc_ready,
             "map_frame": self.map_frame,
             "active_request": task.get("request_id") if task else None,
             "place": task.get("place") if task else None,
@@ -139,6 +179,10 @@ class NavigationService(Node):
         if not tf_ready:
             return 409, {"status": "rejected", "error": "not_ready",
                          "detail": tf_detail}
+        loc_ready, loc_detail = self._localization_status()
+        if not loc_ready:
+            return 409, {"status": "rejected", "error": "not_ready",
+                         "detail": loc_detail}
 
         with self.lock:
             if self.task and self.task.get("phase") not in TERMINAL_PHASES:
@@ -188,6 +232,63 @@ class NavigationService(Node):
             "place": label,
             "target": {"x": x, "y": y, "yaw": yaw},
             "detail": "导航请求已受理",
+        }
+
+    def relocalize(self, payload: dict) -> tuple[int, dict]:
+        """设置 RTAB-Map 初始位姿；只做定位先验，不修改地点表或导航目标的语义。"""
+        self.places.reload_if_changed()
+        with self.lock:
+            if self.task and self.task.get("phase") not in TERMINAL_PHASES:
+                return 409, {"status": "rejected", "error": "busy",
+                             "detail": "已有导航任务在运行，请先取消后再设置初始位姿"}
+        place_text = payload.get("place")
+        if place_text is not None:
+            if not isinstance(place_text, str) or not place_text.strip():
+                return 400, {"status": "rejected", "error": "bad_request",
+                             "detail": "place 必须是非空字符串"}
+            place = self.places.resolve(place_text)
+            if place is None:
+                return 404, {"status": "rejected", "error": "unknown_place",
+                             "detail": f"地点表里没有 {place_text}"}
+            x, y, yaw = place.x, place.y, place.yaw
+            label = place.name
+        else:
+            try:
+                x = float(payload["x"])
+                y = float(payload["y"])
+                yaw = float(payload.get("yaw", 0.0))
+            except (KeyError, TypeError, ValueError):
+                return 400, {"status": "rejected", "error": "bad_request",
+                             "detail": "需要 place 或 x/y/yaw"}
+            if not all(math.isfinite(v) for v in (x, y, yaw)):
+                return 400, {"status": "rejected", "error": "bad_request",
+                             "detail": "坐标必须是有限数值"}
+            label = f"({x:.2f}, {y:.2f})"
+
+        message = PoseWithCovarianceStamped()
+        message.header.frame_id = self.map_frame
+        message.header.stamp = self.get_clock().now().to_msg()
+        message.pose.pose.position.x = x
+        message.pose.pose.position.y = y
+        message.pose.pose.position.z = 0.0
+        message.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        message.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        message.pose.covariance[0] = 0.25
+        message.pose.covariance[7] = 0.25
+        message.pose.covariance[35] = 0.25
+        for _ in range(3):
+            self.initial_pose_publisher.publish(message)
+            time.sleep(0.05)
+        with self.lock:
+            self._localization_state = "initializing"
+            self._localization_state_at = time.monotonic()
+        self.get_logger().info(
+            f"Relocalize request: {label} x={x:.3f} y={y:.3f} yaw={yaw:.3f}")
+        return 200, {
+            "status": "accepted",
+            "place": label,
+            "target": {"x": x, "y": y, "yaw": yaw},
+            "detail": "已发送初始位姿，等待 RTAB-Map 重定位",
         }
 
     def cancel(self, payload: dict) -> tuple[int, dict]:
@@ -331,6 +432,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Expected JSON object")
             if self.path == "/goto":
                 code, result = node.go_to(payload)
+            elif self.path == "/relocalize":
+                code, result = node.relocalize(payload)
             elif self.path == "/cancel":
                 code, result = node.cancel(payload)
             else:

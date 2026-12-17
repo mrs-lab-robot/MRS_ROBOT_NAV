@@ -1,0 +1,7 @@
+image: map_cli_03.pgm
+resolution: 0.05
+origin: [-15.0182, -8.83927, 0.0]
+negate: 0
+occupied_thresh: 0.5
+free_thresh: 0.196
+
