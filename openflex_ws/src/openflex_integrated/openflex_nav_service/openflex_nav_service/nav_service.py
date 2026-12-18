@@ -41,6 +41,7 @@ from .localization_verify import OccupancyMap, transform_scan_points
 from .places import Place, PlaceBook
 
 TERMINAL_PHASES = {"completed", "failed", "cancelled", "rejected", "unknown"}
+ACTIVE_PHASES = {"accepted", "navigating", "pausing", "paused", "cancelling"}
 
 
 class NavigationService(Node):
@@ -366,6 +367,7 @@ class NavigationService(Node):
             "active_request": task.get("request_id") if task else None,
             "place": task.get("place") if task else None,
             "phase": task.get("phase") if task else "idle",
+            "paused": bool(task and task.get("paused")),
             "remaining_distance": task.get("remaining_distance") if task else None,
             "recoveries": task.get("recoveries", 0) if task else 0,
             "places": self.places.catalog(),
@@ -448,32 +450,24 @@ class NavigationService(Node):
                 "detail": "导航请求已受理",
                 "goal_handle": None,
                 "cancel_requested": False,
+                "pause_requested": False,
+                "paused": False,
+                "paused_at": None,
+                "paused_total": 0.0,
                 "remaining_distance": None,
                 "recoveries": 0,
                 "started": time.monotonic(),
             }
             self.task = task
 
-        goal = NavigateToPose.Goal()
-        goal.pose = PoseStamped()
-        goal.pose.header.frame_id = self.map_frame
-        goal.pose.header.stamp = self.get_clock().now().to_msg()
-        goal.pose.pose.position.x = x
-        goal.pose.pose.position.y = y
-        goal.pose.pose.position.z = 0.0
-        goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
-        goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
-
-        try:
-            future = self.action_client.send_goal_async(
-                goal, feedback_callback=lambda fb: self._on_feedback(task, fb))
-        except Exception as exc:  # noqa: BLE001
+        ok, error = self._send_goal(task)
+        if not ok:
             with self.lock:
-                task["phase"] = "failed"
-                task["detail"] = f"发送导航目标失败: {exc}"
+                if self.task is task:
+                    task["phase"] = "failed"
+                    task["detail"] = error
             return 500, {"status": "failed", "request_id": request_id,
-                         "detail": task["detail"]}
-        future.add_done_callback(lambda f: self._on_goal_response(task, f))
+                         "detail": error}
         return 200, {
             "status": "accepted",
             "request_id": request_id,
@@ -558,6 +552,135 @@ class NavigationService(Node):
             "detail": "已发送初始位姿，正在验证扫描匹配",
         }
 
+    def _send_goal(self, task: dict) -> tuple[bool, str]:
+        """Send (or resume) the Nav2 goal for an existing task dictionary."""
+        goal = NavigateToPose.Goal()
+        goal.pose = PoseStamped()
+        goal.pose.header.frame_id = self.map_frame
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x = task["x"]
+        goal.pose.pose.position.y = task["y"]
+        goal.pose.pose.position.z = 0.0
+        yaw = task["yaw"]
+        goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        try:
+            future = self.action_client.send_goal_async(
+                goal, feedback_callback=lambda fb: self._on_feedback(task, fb))
+        except Exception as exc:  # noqa: BLE001
+            return False, f"发送导航目标失败: {exc}"
+        future.add_done_callback(lambda f: self._on_goal_response(task, f))
+        return True, ""
+
+    def pause(self, payload: dict) -> tuple[int, dict]:
+        """Pause the active navigation goal without ending the logical task.
+
+        Nav2's NavigateToPose has no pause action, so we cancel the active goal
+        and remember the target.  Once Nav2 acknowledges the cancel, the task
+        enters ``paused`` (the robot is stopped) and ``/resume`` sends a fresh
+        goal to the same target using the same request_id.
+        """
+        request_id = payload.get("request_id")
+        with self.lock:
+            task = self.task
+            if task is None or task.get("phase") in TERMINAL_PHASES:
+                return 200, {"status": "not_running",
+                             "detail": "没有正在进行的导航任务"}
+            if request_id is not None and request_id != task.get("request_id"):
+                return 404, {"status": "not_running",
+                             "detail": "request_id 与当前任务不匹配"}
+            phase = str(task.get("phase") or "idle")
+            if phase == "paused":
+                return 200, {
+                    "status": "paused", "request_id": task["request_id"],
+                    "place": task.get("place"), "phase": "paused",
+                    "detail": "导航已暂停",
+                }
+            if phase == "pausing":
+                return 200, {
+                    "status": "pausing", "request_id": task["request_id"],
+                    "place": task.get("place"), "phase": "pausing",
+                    "detail": "正在暂停导航",
+                }
+            if phase == "cancelling" or task.get("cancel_requested"):
+                return 409, {
+                    "status": "rejected", "error": "busy",
+                    "request_id": task["request_id"],
+                    "detail": "正在取消导航，无法暂停",
+                }
+            task["pause_requested"] = True
+            task["cancel_requested"] = False
+            task["phase"] = "pausing"
+            task["detail"] = "正在暂停导航"
+            handle = task.get("goal_handle")
+            place = task.get("place")
+        if handle is not None:
+            handle.cancel_goal_async()
+        # If the goal has not been accepted yet, _on_goal_response() will see
+        # pause_requested and cancel it as soon as Nav2 responds.
+        return 200, {
+            "status": "pausing", "request_id": task["request_id"],
+            "place": place, "phase": "pausing", "detail": "正在暂停导航",
+        }
+
+    def resume(self, payload: dict) -> tuple[int, dict]:
+        """Resume a paused task by sending a new goal to its saved target."""
+        request_id = payload.get("request_id")
+        with self.lock:
+            task = self.task
+            if task is None or task.get("phase") in TERMINAL_PHASES:
+                return 200, {"status": "not_running",
+                             "detail": "没有可以继续的导航任务"}
+            if request_id is not None and request_id != task.get("request_id"):
+                return 404, {"status": "not_running",
+                             "detail": "request_id 与当前任务不匹配"}
+            phase = str(task.get("phase") or "idle")
+            if phase in ("pausing", "pausing_stop"):
+                return 409, {
+                    "status": "rejected", "error": "busy",
+                    "request_id": task["request_id"],
+                    "detail": "正在暂停导航，请稍后再继续",
+                }
+            if phase != "paused" or not task.get("paused"):
+                return 200, {
+                    "status": "not_paused", "request_id": task["request_id"],
+                    "place": task.get("place"), "phase": phase,
+                    "detail": "导航没有暂停",
+                }
+            if not self.action_client.server_is_ready():
+                return 409, {
+                    "status": "rejected", "error": "not_ready",
+                    "request_id": task["request_id"],
+                    "detail": "Nav2 navigate_to_pose 未就绪",
+                }
+            now = time.monotonic()
+            paused_at = task.get("paused_at")
+            if paused_at is not None:
+                task["paused_total"] = float(task.get("paused_total", 0.0)) + max(
+                    0.0, now - float(paused_at))
+            task["paused_at"] = None
+            task["paused"] = False
+            task["pause_requested"] = False
+            task["cancel_requested"] = False
+            task["phase"] = "accepted"
+            task["detail"] = "正在恢复导航"
+            task["goal_handle"] = None
+            place = task.get("place")
+        ok, error = self._send_goal(task)
+        if not ok:
+            with self.lock:
+                if self.task is task:
+                    task["phase"] = "paused"
+                    task["paused"] = True
+                    task["paused_at"] = time.monotonic()
+                    task["detail"] = error
+            return 500, {"status": "failed", "request_id": request_id,
+                         "detail": error}
+        return 200, {
+            "status": "resumed", "request_id": task["request_id"],
+            "place": place, "phase": "accepted", "detail": "继续导航",
+        }
+
     def cancel(self, payload: dict) -> tuple[int, dict]:
         request_id = payload.get("request_id")
         with self.lock:
@@ -569,6 +692,16 @@ class NavigationService(Node):
                 return 404, {"status": "not_running",
                              "detail": "request_id 与当前任务不匹配"}
             task["cancel_requested"] = True
+            task["pause_requested"] = False
+            task["paused"] = False
+            task["paused_at"] = None
+            if task.get("phase") == "paused":
+                task["phase"] = "cancelled"
+                task["detail"] = "导航已取消"
+                task["goal_handle"] = None
+                return 200, {"status": "cancelled",
+                             "request_id": task["request_id"],
+                             "detail": "导航已取消"}
             task["phase"] = "cancelling"
             task["detail"] = "正在取消导航"
             handle = task.get("goal_handle")
@@ -594,10 +727,13 @@ class NavigationService(Node):
             if task.get("cancel_requested"):
                 task["phase"] = "cancelling"
                 task["detail"] = "正在取消导航"
+            elif task.get("pause_requested"):
+                task["phase"] = "pausing"
+                task["detail"] = "正在暂停导航"
             else:
                 task["phase"] = "navigating"
                 task["detail"] = "正在导航"
-        if task.get("cancel_requested"):
+        if task.get("cancel_requested") or task.get("pause_requested"):
             handle.cancel_goal_async()
         handle.get_result_async().add_done_callback(
             lambda f: self._on_result(task, f))
@@ -609,7 +745,9 @@ class NavigationService(Node):
             feedback = msg.feedback
             task["remaining_distance"] = float(feedback.distance_remaining)
             task["recoveries"] = int(getattr(feedback, "number_of_recoveries", 0))
-            if task.get("phase") not in {"cancelling", "completed", "failed", "cancelled"}:
+            if task.get("phase") not in {
+                    "pausing", "paused", "cancelling",
+                    "completed", "failed", "cancelled"}:
                 task["phase"] = "navigating"
 
     def _on_result(self, task: dict, future) -> None:
@@ -622,11 +760,32 @@ class NavigationService(Node):
         if status == GoalStatus.STATUS_SUCCEEDED:
             self._finish(task, "completed", "已到达目标地点")
         elif status == GoalStatus.STATUS_CANCELED:
-            self._finish(task, "cancelled", "导航已取消")
+            with self.lock:
+                paused = bool(task.get("pause_requested")
+                              and not task.get("cancel_requested"))
+            if paused:
+                self._finish_paused(task)
+            else:
+                self._finish(task, "cancelled", "导航已取消")
         elif status == GoalStatus.STATUS_ABORTED:
             self._finish(task, "failed", "导航失败，可能被障碍物挡住或目标不可达")
         else:
             self._finish(task, "failed", f"导航结束状态异常: {status}")
+
+    def _finish_paused(self, task: dict) -> None:
+        with self.lock:
+            if self.task is not task:
+                return
+            task["phase"] = "paused"
+            task["detail"] = "导航已暂停"
+            task["goal_handle"] = None
+            task["paused"] = True
+            task["pause_requested"] = False
+            task["cancel_requested"] = False
+            if task.get("paused_at") is None:
+                task["paused_at"] = time.monotonic()
+        self.get_logger().info(
+            f"导航暂停：{task.get('place')} request={task.get('request_id')}")
 
     def _finish(self, task: dict, phase: str, detail: str) -> None:
         with self.lock:
@@ -635,6 +794,10 @@ class NavigationService(Node):
             task["phase"] = phase
             task["detail"] = detail
             task["goal_handle"] = None
+            task["paused"] = False
+            task["pause_requested"] = False
+            task["cancel_requested"] = False
+            task["paused_at"] = None
         if phase == "completed":
             self.get_logger().info(
                 f"导航完成：{task.get('place')} request={task.get('request_id')}")
@@ -649,9 +812,13 @@ class NavigationService(Node):
             task = self.task
             if task is None or task.get("phase") in TERMINAL_PHASES:
                 return
-            elapsed = time.monotonic() - task["started"]
+            if task.get("phase") == "paused":
+                return
+            elapsed = (time.monotonic() - task["started"]
+                       - float(task.get("paused_total", 0.0)))
             if elapsed > self.max_nav_secs and task.get("phase") != "cancelling":
                 task["cancel_requested"] = True
+                task["pause_requested"] = False
                 task["phase"] = "cancelling"
                 task["detail"] = "导航超时，正在取消"
                 handle = task.get("goal_handle")
@@ -703,6 +870,10 @@ class Handler(BaseHTTPRequestHandler):
                 code, result = node.go_to(payload)
             elif self.path == "/relocalize":
                 code, result = node.relocalize(payload)
+            elif self.path == "/pause":
+                code, result = node.pause(payload)
+            elif self.path == "/resume":
+                code, result = node.resume(payload)
             elif self.path == "/cancel":
                 code, result = node.cancel(payload)
             else:
