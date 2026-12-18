@@ -8,6 +8,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -31,6 +32,15 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "max_nav_secs", default_value="300.0",
             description="Cancel a navigation task after this many seconds"),
+        DeclareLaunchArgument(
+            "require_scan_verification", default_value="true",
+            description="Verify operator initial pose against scan and map"),
+        DeclareLaunchArgument(
+            "scan_match_min_score", default_value="0.45",
+            description="Minimum scan-to-map match ratio for localization"),
+        DeclareLaunchArgument(
+            "relocalize_verify_timeout", default_value="20.0",
+            description="Seconds to wait for localization verification"),
         Node(
             package="openflex_nav_service",
             executable="nav_service",
@@ -41,6 +51,12 @@ def generate_launch_description():
                 "places_file": LaunchConfiguration("places_file"),
                 "map_frame": LaunchConfiguration("map_frame"),
                 "max_nav_secs": LaunchConfiguration("max_nav_secs"),
+                "require_scan_verification": ParameterValue(
+                    LaunchConfiguration("require_scan_verification"), value_type=bool),
+                "scan_match_min_score": ParameterValue(
+                    LaunchConfiguration("scan_match_min_score"), value_type=float),
+                "relocalize_verify_timeout": ParameterValue(
+                    LaunchConfiguration("relocalize_verify_timeout"), value_type=float),
             }],
         ),
     ])

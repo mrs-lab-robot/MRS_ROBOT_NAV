@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import socketserver
 import stat
 import threading
@@ -21,13 +22,22 @@ import rclpy
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import OccupancyGrid
 from rclpy.action import ActionClient
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.qos import (
+    DurabilityPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+    qos_profile_sensor_data,
+)
 from rclpy.time import Time
+from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
+from .localization_verify import OccupancyMap, transform_scan_points
 from .places import Place, PlaceBook
 
 TERMINAL_PHASES = {"completed", "failed", "cancelled", "rejected", "unknown"}
@@ -64,6 +74,61 @@ class NavigationService(Node):
         )
         self.initial_pose_publisher = self.create_publisher(
             PoseWithCovarianceStamped, "/initialpose", 10)
+
+        # Scan-to-map verification: the operator prior is only accepted after
+        # the current laser scan has been checked against the loaded map.
+        self.declare_parameter("require_scan_verification", True)
+        self.declare_parameter("scan_match_min_score", 0.45)
+        self.declare_parameter("scan_match_near_distance", 0.25)
+        self.declare_parameter("scan_match_min_known_points", 20)
+        self.declare_parameter("scan_match_timeout", 3.0)
+        self.declare_parameter("relocalize_verify_timeout", 20.0)
+        self.declare_parameter("scan_topic", "/rtabmap/scan")
+        self.declare_parameter("map_topic", "/map")
+        self.require_scan_verification = bool(
+            self.get_parameter("require_scan_verification").value)
+        self.scan_match_min_score = max(
+            0.0, min(1.0, float(self.get_parameter("scan_match_min_score").value)))
+        self.scan_match_near_distance = max(
+            0.05, float(self.get_parameter("scan_match_near_distance").value))
+        self.scan_match_min_known_points = max(
+            5, int(self.get_parameter("scan_match_min_known_points").value))
+        self.scan_match_timeout = max(
+            0.5, float(self.get_parameter("scan_match_timeout").value))
+        self.relocalize_verify_timeout = max(
+            5.0, float(self.get_parameter("relocalize_verify_timeout").value))
+
+        self._map_grid: OccupancyMap | None = None
+        self._map_stamp: tuple[int, int] | None = None
+        self._map_at = 0.0
+        self._scan_score: float | None = None
+        self._scan_score_detail = ""
+        self._scan_score_at = 0.0
+        self._scan_match_stats: dict | None = None
+        self._scan_match_valid = False
+        self._verified = not self.require_scan_verification
+        self._verification_error = ""
+        self._verification_deadline: float | None = None
+        self._verification_prior: dict | None = None
+        self._verification_prior_at = 0.0
+        self._good_score_streak = 0
+        self._bad_score_streak = 0
+
+        map_qos = QoSProfile(depth=1)
+        map_qos.reliability = ReliabilityPolicy.RELIABLE
+        map_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
+        self.create_subscription(
+            OccupancyGrid,
+            str(self.get_parameter("map_topic").value),
+            self._on_map,
+            map_qos,
+        )
+        self.create_subscription(
+            LaserScan,
+            str(self.get_parameter("scan_topic").value),
+            self._on_scan,
+            qos_profile_sensor_data,
+        )
 
         self.action_client = ActionClient(self, NavigateToPose, "navigate_to_pose")
         self.tf_buffer = Buffer()
@@ -107,6 +172,128 @@ class NavigationService(Node):
         self._localization_state = str(message.data or "").strip().lower()
         self._localization_state_at = time.monotonic()
 
+    def _on_map(self, message: OccupancyGrid) -> None:
+        stamp = (int(message.header.stamp.sec), int(message.header.stamp.nanosec))
+        if stamp == self._map_stamp and self._map_grid is not None:
+            return
+        try:
+            grid = OccupancyMap(
+                message.info.width,
+                message.info.height,
+                float(message.info.resolution),
+                float(message.info.origin.position.x),
+                float(message.info.origin.position.y),
+                message.data,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().warning(f"无法解析地图: {exc}")
+            return
+        self._map_grid = grid
+        self._map_stamp = stamp
+        self._map_at = time.monotonic()
+        self.get_logger().info(
+            f"Localization map loaded: {grid.width}x{grid.height} "
+            f"resolution={grid.resolution:.3f}")
+
+    def _on_scan(self, scan: LaserScan) -> None:
+        if not self.require_scan_verification:
+            return
+        if self._map_grid is None:
+            return
+        state = self._localization_state
+        if state not in {"global", "tracking", "odom_tracking"}:
+            return
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                self.map_frame, scan.header.frame_id, Time())
+        except Exception:  # noqa: BLE001
+            return
+        translation = transform.transform.translation
+        rotation = transform.transform.rotation
+        yaw = math.atan2(
+            2.0 * (rotation.w * rotation.z + rotation.x * rotation.y),
+            1.0 - 2.0 * (rotation.y * rotation.y + rotation.z * rotation.z),
+        )
+        points = transform_scan_points(
+            scan.ranges, scan.angle_min, scan.angle_increment,
+            scan.range_min, scan.range_max,
+            float(translation.x), float(translation.y), yaw)
+        result = self._map_grid.match(
+            points,
+            near_distance=self.scan_match_near_distance,
+            min_known_points=self.scan_match_min_known_points,
+        )
+        with self.lock:
+            self._scan_score = result.score
+            self._scan_score_detail = result.detail
+            self._scan_score_at = time.monotonic()
+            self._scan_match_valid = result.valid
+            self._scan_match_stats = {
+                "known_points": result.known_points,
+                "matched_points": result.matched_points,
+                "mismatch_points": result.mismatch_points,
+                "unknown_points": result.unknown_points,
+                "out_of_bounds_points": result.out_of_bounds_points,
+            }
+
+    def _evaluate_verification(self, state_ok: bool, now: float) -> None:
+        if not self.require_scan_verification:
+            self._verified = state_ok
+            if not state_ok:
+                self._verification_error = ""
+            return
+        score = self._scan_score
+        score_fresh = (
+            score is not None and self._scan_score_at > 0.0
+            and now - self._scan_score_at <= self.scan_match_timeout)
+        good = bool(score_fresh and score >= self.scan_match_min_score)
+        if state_ok and good:
+            self._good_score_streak += 1
+            self._bad_score_streak = 0
+        elif state_ok:
+            self._bad_score_streak += 1
+            self._good_score_streak = 0
+        else:
+            self._good_score_streak = 0
+            self._bad_score_streak = 0
+            self._verified = False
+        required_streak = 2
+        if state_ok and self._good_score_streak >= required_streak:
+            if not self._verified:
+                if score is not None:
+                    self.get_logger().info(
+                        f"Localization verified: score={score:.2f} "
+                        f"{self._scan_score_detail}")
+            self._verified = True
+            self._verification_error = ""
+            self._verification_deadline = None
+            self._verification_prior = None
+        elif self._verified and state_ok and self._bad_score_streak >= 3:
+            self._verified = False
+            self._verification_error = (
+                f"定位匹配质量下降（得分 {score:.2f}）" if score is not None
+                else "定位扫描匹配数据过期")
+            self.get_logger().warning(self._verification_error)
+        if (not self._verified and self._verification_deadline is not None
+                and now > self._verification_deadline):
+            if self._map_grid is None:
+                reason = "未收到地图，无法验证初始定位"
+            elif score is None:
+                reason = "未收到激光扫描，无法验证初始定位"
+            elif not score_fresh:
+                reason = "扫描匹配结果过期，无法验证初始定位"
+            else:
+                reason = (
+                    f"初始定位未通过扫描匹配验证（得分 {score:.2f}，"
+                    f"要求 ≥ {self.scan_match_min_score:.2f}）；"
+                    "请检查位姿、地图重影或雷达遮挡")
+            self._verification_error = reason
+            self._verification_deadline = None
+            self._verification_prior = None
+            self._good_score_streak = 0
+            self._bad_score_streak = 0
+            self.get_logger().warning(reason)
+
     def _localization_status(self) -> tuple[bool, str]:
         if not self.require_localization_state:
             return True, ""
@@ -124,17 +311,34 @@ class NavigationService(Node):
         server_ready = self.action_client.server_is_ready()
         tf_ready, tf_detail = self._tf_ready()
         loc_ready, loc_detail = self._localization_status()
+        now = time.monotonic()
         with self.lock:
+            self._evaluate_verification(loc_ready, now)
+            verified = self._verified
+            verification_error = self._verification_error
+            score = self._scan_score
+            score_detail = self._scan_score_detail
+            score_at = self._scan_score_at
+            map_grid = self._map_grid
+            prior = dict(self._verification_prior) if self._verification_prior else None
             task = dict(self.task) if self.task else None
             if task:
                 task.pop("goal_handle", None)
-        ready = server_ready and tf_ready and loc_ready
+        ready = server_ready and tf_ready and loc_ready and (
+            verified or not self.require_scan_verification)
         if not server_ready:
             detail = "Nav2 navigate_to_pose 未就绪"
         elif not tf_ready:
             detail = tf_detail
         elif not loc_ready:
             detail = loc_detail
+        elif not verified:
+            if verification_error:
+                detail = verification_error
+            elif score is not None:
+                detail = f"正在验证初始定位（扫描匹配 {score:.2f}）"
+            else:
+                detail = "正在验证初始定位（等待扫描匹配）"
         else:
             detail = ""
         return {
@@ -143,6 +347,20 @@ class NavigationService(Node):
             "detail": detail,
             "localization_state": self._localization_state,
             "localization_ready": loc_ready,
+            "localization_verified": verified,
+            "localization_score": round(score, 3) if score is not None else None,
+            "localization_error": verification_error,
+            "localization": {
+                "state": self._localization_state,
+                "state_ready": loc_ready,
+                "verified": verified,
+                "score": round(score, 3) if score is not None else None,
+                "score_detail": score_detail,
+                "score_age_sec": round(now - score_at, 2) if score_at else None,
+                "error": verification_error,
+                "map_loaded": map_grid is not None,
+                "prior": prior,
+            },
             "robot_pose": self._current_pose() if tf_ready else None,
             "map_frame": self.map_frame,
             "active_request": task.get("request_id") if task else None,
@@ -199,9 +417,20 @@ class NavigationService(Node):
             return 409, {"status": "rejected", "error": "not_ready",
                          "detail": tf_detail}
         loc_ready, loc_detail = self._localization_status()
+        with self.lock:
+            self._evaluate_verification(loc_ready, time.monotonic())
+            verified = self._verified
+            verification_error = self._verification_error
+            score = self._scan_score
         if not loc_ready:
             return 409, {"status": "rejected", "error": "not_ready",
-                         "detail": loc_detail}
+                         "detail": verification_error or loc_detail}
+        if not verified and self.require_scan_verification:
+            detail = verification_error or (
+                f"定位尚未通过扫描匹配验证（得分 {score:.2f}）"
+                if score is not None else "定位尚未通过扫描匹配验证")
+            return 409, {"status": "rejected", "error": "not_ready",
+                         "detail": detail}
 
         with self.lock:
             if self.task and self.task.get("phase") not in TERMINAL_PHASES:
@@ -295,19 +524,38 @@ class NavigationService(Node):
         message.pose.covariance[0] = 0.25
         message.pose.covariance[7] = 0.25
         message.pose.covariance[35] = 0.25
+        now = time.monotonic()
+        with self.lock:
+            self._verified = not self.require_scan_verification
+            self._verification_error = ""
+            self._verification_deadline = (
+                now + self.relocalize_verify_timeout
+                if self.require_scan_verification else None)
+            self._verification_prior = {
+                "place": label,
+                "x": x,
+                "y": y,
+                "yaw": yaw,
+                "requested_at": now,
+            }
+            self._verification_prior_at = now
+            self._good_score_streak = 0
+            self._bad_score_streak = 0
+            self._scan_score = None
+            self._scan_score_detail = ""
+            self._scan_score_at = 0.0
+            self._localization_state = "initializing"
+            self._localization_state_at = now
         for _ in range(3):
             self.initial_pose_publisher.publish(message)
             time.sleep(0.05)
-        with self.lock:
-            self._localization_state = "initializing"
-            self._localization_state_at = time.monotonic()
         self.get_logger().info(
             f"Relocalize request: {label} x={x:.3f} y={y:.3f} yaw={yaw:.3f}")
         return 200, {
             "status": "accepted",
             "place": label,
             "target": {"x": x, "y": y, "yaw": yaw},
-            "detail": "已发送初始位姿，等待 RTAB-Map 重定位",
+            "detail": "已发送初始位姿，正在验证扫描匹配",
         }
 
     def cancel(self, payload: dict) -> tuple[int, dict]:
@@ -395,7 +643,9 @@ class NavigationService(Node):
                 f"导航结束：{phase} {detail} request={task.get('request_id')}")
 
     def _tick(self) -> None:
+        loc_ready, _ = self._localization_status()
         with self.lock:
+            self._evaluate_verification(loc_ready, time.monotonic())
             task = self.task
             if task is None or task.get("phase") in TERMINAL_PHASES:
                 return
@@ -485,7 +735,23 @@ def main(args=None) -> None:
         if parent.st_uid != os.getuid() or stat.S_IMODE(parent.st_mode) & 0o077:
             raise ValueError("socket 父目录必须是当前用户的私有目录")
         if path.exists():
-            raise ValueError("socket 已存在；请确认旧服务已退出后再清理")
+            active = False
+            try:
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    probe.settimeout(0.3)
+                    probe.connect(str(path))
+                    active = True
+                finally:
+                    probe.close()
+            except OSError:
+                active = False
+            if active:
+                raise ValueError("socket 已存在；请确认旧服务已退出后再清理")
+            try:
+                path.unlink()
+            except OSError:
+                pass
         server = Server(str(path), Handler)
         server.node = node
         os.chmod(path, 0o600)
