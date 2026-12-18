@@ -58,6 +58,11 @@ def setup(context):
         package_share, 'config', 'navigation', 'navigate_through_poses.xml')
     use_amcl = IfCondition(context.launch_configurations['use_amcl_localization'])
     no_amcl = IfCondition('false' if context.launch_configurations['use_amcl_localization'].lower() == 'true' else 'true')
+    use_global_relocalization = (
+        context.launch_configurations.get('use_global_relocalization', 'false').lower() == 'true')
+    global_scan_enabled = (
+        context.launch_configurations['use_amcl_localization'].lower() == 'true'
+        or use_global_relocalization)
     # Navigation rejects unknown cells; isolated unobserved cells on open floor
     # are filled in a copy for map_server. The saved map is not modified.
     served_map_yaml, filled_cells = navigation_map_yaml(driving_map)
@@ -202,15 +207,19 @@ def setup(context):
             package='openflex_rtabmap', executable='nav_lifecycle_gate', output='screen'),
         Node(
             package='openflex_rtabmap', executable='global_scan_localizer',
-            # This is an AMCL initializer only. Its 2-D scan-to-grid score is
-            # not RTAB-Map's visual+ICP registration confidence, so publishing
-            # its pose into the default RTAB-Map path can bias RTAB-Map toward
-            # a geometrically plausible but wrong region of a repetitive map.
-            # In the default mode RTAB-Map owns the complete localization
-            # process and receives no external /initialpose at startup.
+            # Optional 2-D distance-field initializer: AMCL fallback mode, or
+            # explicit use_global_relocalization:=true for the RTAB-Map path.
+            # It publishes /initialpose only after multi-frame score/margin
+            # checks, and the navigation service still verifies the scan before
+            # allowing Nav2 goals.
             name='global_scan_localizer', output='screen',
-            condition=use_amcl,
-            parameters=[{'map_yaml': map_yaml, 'scan_topic': '/rtabmap/scan'}],
+            condition=IfCondition('true' if global_scan_enabled else 'false'),
+            parameters=[{
+                'map_yaml': map_yaml,
+                'scan_topic': '/rtabmap/scan',
+                'publish_initial_pose': True,
+                'dry_run': False,
+            }],
         ),
         *nav2_nodes,
         rviz_shutdown,
@@ -250,6 +259,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'use_amcl_localization', default_value='false',
             description='Optional Nav2 AMCL fallback. Disabled by default so RTAB-Map owns map->odom.'),
+        DeclareLaunchArgument(
+            'use_global_relocalization', default_value='false',
+            description='Start 2-D multi-frame global scan initialization in RTAB-Map mode; publishes /initialpose only when score and margin pass.'),
         DeclareLaunchArgument(
             'use_rgbd_localization', default_value='true',
             description='Use the saved RGB-D features for global candidates and Livox ICP for geometric verification.'),
