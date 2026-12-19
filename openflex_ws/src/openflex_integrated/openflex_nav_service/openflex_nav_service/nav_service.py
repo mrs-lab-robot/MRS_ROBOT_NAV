@@ -79,7 +79,7 @@ class NavigationService(Node):
         # Scan-to-map verification: the operator prior is only accepted after
         # the current laser scan has been checked against the loaded map.
         self.declare_parameter("require_scan_verification", True)
-        self.declare_parameter("scan_match_min_score", 0.45)
+        self.declare_parameter("scan_match_min_score", 0.85)
         self.declare_parameter("scan_match_near_distance", 0.25)
         self.declare_parameter("scan_match_min_known_points", 20)
         self.declare_parameter("scan_match_timeout", 3.0)
@@ -275,6 +275,12 @@ class NavigationService(Node):
                 f"定位匹配质量下降（得分 {score:.2f}）" if score is not None
                 else "定位扫描匹配数据过期")
             self.get_logger().warning(self._verification_error)
+        if (not self._verified and state_ok
+                and self._verification_deadline is None):
+            # Automatic start-up localization (global scan prior) must also
+            # eventually report a failure instead of showing "verifying"
+            # forever when the scan and map disagree.
+            self._verification_deadline = now + self.relocalize_verify_timeout
         if (not self._verified and self._verification_deadline is not None
                 and now > self._verification_deadline):
             if self._map_grid is None:

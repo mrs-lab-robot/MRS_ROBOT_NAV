@@ -59,7 +59,7 @@ def setup(context):
     use_amcl = IfCondition(context.launch_configurations['use_amcl_localization'])
     no_amcl = IfCondition('false' if context.launch_configurations['use_amcl_localization'].lower() == 'true' else 'true')
     use_global_relocalization = (
-        context.launch_configurations.get('use_global_relocalization', 'false').lower() == 'true')
+        context.launch_configurations.get('use_global_relocalization', 'true').lower() == 'true')
     global_scan_enabled = (
         context.launch_configurations['use_amcl_localization'].lower() == 'true'
         or use_global_relocalization)
@@ -207,11 +207,13 @@ def setup(context):
             package='openflex_rtabmap', executable='nav_lifecycle_gate', output='screen'),
         Node(
             package='openflex_rtabmap', executable='global_scan_localizer',
-            # Optional 2-D distance-field initializer: AMCL fallback mode, or
-            # explicit use_global_relocalization:=true for the RTAB-Map path.
-            # It publishes /initialpose only after multi-frame score/margin
-            # checks, and the navigation service still verifies the scan before
-            # allowing Nav2 goals.
+            # 2-D distance-field initializer for every navigation start. It
+            # searches the whole occupancy map from the live stationary scan
+            # window (RTAB-Map's LiDAR proximity search alone stays around the
+            # StartAtOrigin seed), then publishes /initialpose only after
+            # multi-frame score/margin checks and after RTAB-Map is ready.
+            # The navigation service still verifies the scan before Nav2 goals.
+            # Disable with use_global_relocalization:=false for manual starts.
             name='global_scan_localizer', output='screen',
             condition=IfCondition('true' if global_scan_enabled else 'false'),
             parameters=[{
@@ -260,7 +262,7 @@ def generate_launch_description():
             'use_amcl_localization', default_value='false',
             description='Optional Nav2 AMCL fallback. Disabled by default so RTAB-Map owns map->odom.'),
         DeclareLaunchArgument(
-            'use_global_relocalization', default_value='false',
+            'use_global_relocalization', default_value='true',
             description='Start 2-D multi-frame global scan initialization in RTAB-Map mode; publishes /initialpose only when score and margin pass.'),
         DeclareLaunchArgument(
             'use_rgbd_localization', default_value='true',

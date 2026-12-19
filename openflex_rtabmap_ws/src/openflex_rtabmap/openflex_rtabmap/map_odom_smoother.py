@@ -244,20 +244,38 @@ class MapOdomSmoother(Node):
         self.odometry_pose = current
 
     def on_relocalization_request(self, message):
+        try:
+            pose = message.pose.pose
+            base_in_map = (
+                float(pose.position.x),
+                float(pose.position.y),
+                yaw_from_quaternion(pose.orientation),
+            )
+            # /initialpose carries the robot pose in map, while Info and this
+            # smoother work on map->odom. Convert through the live EKF pose:
+            # base_map = R(yaw_map_odom) * base_odom + t_map_odom.
+            if self.odometry_pose is not None:
+                ox, oy, oyaw = self.odometry_pose
+                yaw = normalize_angle(base_in_map[2] - oyaw)
+                tx = base_in_map[0] - (math.cos(yaw) * ox - math.sin(yaw) * oy)
+                ty = base_in_map[1] - (math.sin(yaw) * ox + math.cos(yaw) * oy)
+                target = (tx, ty, yaw)
+            else:
+                target = base_in_map
+        except Exception:  # noqa: BLE001
+            target = None
+        if (target is not None and self.first_match_received
+                and not self.manual_relocalize_pending and
+                not self._target_differs(target, self.target, 0.2, 0.1)):
+            # Repeated identical /initialpose (for example a redundant global
+            # prior or a double click) must not restart an active correction.
+            return
         self.gate.reset()
         self.gate_held_since = None
         self.candidate = None
         self.candidate_count = 0
         self.manual_relocalize_pending = True
-        try:
-            pose = message.pose.pose
-            self.manual_relocalize_target = (
-                float(pose.position.x),
-                float(pose.position.y),
-                yaw_from_quaternion(pose.orientation),
-            )
-        except Exception:  # noqa: BLE001
-            self.manual_relocalize_target = None
+        self.manual_relocalize_target = target
 
     def on_global_scan_localization(self, message):
         if message.data == 'accepted':
@@ -337,16 +355,21 @@ class MapOdomSmoother(Node):
                 throttle_duration_sec=2.0)
             return
         now = self.get_clock().now().nanoseconds / 1e9
-        if (self.manual_relocalize_pending and not accepted_match
-                and self.manual_relocalize_target is not None):
+        if self.manual_relocalize_pending and self.manual_relocalize_target is not None:
+            # After /initialpose RTAB-Map may still emit an accepted-looking
+            # match from its previous (origin-seeded) localization.  A manual
+            # or global prior is only satisfied once RTAB-Map's map->odom
+            # estimate actually agrees with the requested target.
             target = self.manual_relocalize_target
             position_error = math.hypot(values[0] - target[0], values[1] - target[1])
             yaw_error = abs(normalize_angle(values[2] - target[2]))
-            if position_error <= 0.6 and yaw_error <= math.radians(15.0):
-                accepted_match = True
-                self.get_logger().info(
-                    'Accepting RTAB-Map estimate from operator /initialpose: '
-                    'x=%.2f y=%.2f yaw=%.2f' % values)
+            if position_error > 0.6 or yaw_error > math.radians(15.0):
+                return
+            accepted_match = True
+            self.get_logger().info(
+                'Accepting RTAB-Map estimate from /initialpose: '
+                'x=%.2f y=%.2f yaw=%.2f' % values,
+                throttle_duration_sec=2.0)
         if self.candidate is None:
             if not accepted_match:
                 return

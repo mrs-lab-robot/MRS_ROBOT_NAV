@@ -36,7 +36,7 @@ def generate_launch_description():
             "require_scan_verification", default_value="true",
             description="Verify operator initial pose against scan and map"),
         DeclareLaunchArgument(
-            "scan_match_min_score", default_value="0.45",
+            "scan_match_min_score", default_value="0.85",
             description="Minimum scan-to-map match ratio for localization"),
         DeclareLaunchArgument(
             "relocalize_verify_timeout", default_value="20.0",

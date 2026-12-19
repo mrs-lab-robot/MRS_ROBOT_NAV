@@ -22,6 +22,7 @@ from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rtabmap_msgs.msg import Info
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
 
@@ -70,6 +71,12 @@ class GlobalScanLocalizer(Node):
             'max_stationary_rotation_deg': 12.0,
             'publish_initial_pose': True,
             'dry_run': False,
+            # In the navigation stack, wait until RTAB-Map has loaded its
+            # database and is processing frames before publishing the prior;
+            # an early /initialpose sent while RTAB-Map is still loading is lost.
+            'wait_for_rtabmap_info': True,
+            'rtabmap_info_topic': '/rtabmap/info',
+            'rtabmap_info_timeout': 8.0,
         }
         self.params = {
             key: self.declare_parameter(key, value).value
@@ -91,6 +98,9 @@ class GlobalScanLocalizer(Node):
             float(self.params['max_stationary_rotation_deg']))
         self.publish_initial_pose = bool(self.params['publish_initial_pose'])
         self.dry_run = bool(self.params['dry_run'])
+        self.wait_for_rtabmap_info = bool(self.params['wait_for_rtabmap_info'])
+        self.rtabmap_info_timeout = max(
+            0.0, float(self.params['rtabmap_info_timeout']))
 
         if not self.map_yaml:
             raise RuntimeError('map_yaml is required')
@@ -111,6 +121,8 @@ class GlobalScanLocalizer(Node):
         self.initialized = False
         self.last_search = 0.0
         self.pending = None
+        self.pending_prior = None
+        self.rtabmap_seen = False
         self.search_count = 0
 
         self.publisher = self.create_publisher(
@@ -123,6 +135,9 @@ class GlobalScanLocalizer(Node):
             LaserScan, self.scan_topic, self.on_scan, qos_profile_sensor_data)
         self.create_subscription(
             Odometry, self.odom_topic, self.on_odom, qos_profile_sensor_data)
+        self.create_subscription(
+            Info, str(self.params['rtabmap_info_topic']),
+            self.on_rtabmap_info, 2)
         self.create_timer(0.2, self.tick)
         self.get_logger().info(
             'global scan localizer loaded %dx%d map at %.3f m/cell, '
@@ -158,6 +173,13 @@ class GlobalScanLocalizer(Node):
             if len(self.scans) > self.frame_count:
                 self.scans = self.scans[-self.frame_count:]
 
+    def on_rtabmap_info(self, _message: Info) -> None:
+        if not self.rtabmap_seen:
+            self.rtabmap_seen = True
+            self.get_logger().info(
+                'RTAB-Map is ready; global scan prior may be published')
+        self._maybe_publish_prior()
+
     def _stationary_ok(self, frames: list[dict]) -> bool:
         if not self.require_stationary or len(frames) < 2:
             return True
@@ -178,6 +200,7 @@ class GlobalScanLocalizer(Node):
         if pending is not None:
             self._handle_result(pending)
             return
+        self._maybe_publish_prior()
         if self.initialized or self.running or now - self.last_search < self.search_interval:
             return
         with self.lock:
@@ -252,6 +275,19 @@ class GlobalScanLocalizer(Node):
                 'global scan candidate high-confidence (dry_run=%s, publish=%s)' % (
                     self.dry_run, self.publish_initial_pose))
             return
+        self.pending_prior = (best, margin, time.monotonic())
+        self._maybe_publish_prior()
+
+    def _maybe_publish_prior(self) -> None:
+        if self.pending_prior is None or self.initialized:
+            return
+        best, margin, created = self.pending_prior
+        ready = (
+            not self.wait_for_rtabmap_info or self.rtabmap_seen or
+            time.monotonic() - created >= self.rtabmap_info_timeout)
+        if not ready:
+            return
+        self.pending_prior = None
         message = PoseWithCovarianceStamped()
         message.header.stamp = self.get_clock().now().to_msg()
         message.header.frame_id = self.map_frame

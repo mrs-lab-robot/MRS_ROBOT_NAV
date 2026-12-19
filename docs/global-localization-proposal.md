@@ -95,7 +95,7 @@
   只有 `min_score=0.85` 且 `min_margin=0.06` 才发布 `/initialpose` 先验。
 - 导航 launch 新增开关：
   `ros2 launch openflex_rtabmap navigation.launch.py ... use_global_relocalization:=true`
-  （默认 false）；也支持 `dry_run:=true` 只打印候选。
+  （2026-12-19 起默认 true，可显式传 false 关闭）；也支持 `dry_run:=true` 只打印候选。
 - 现场实测（机器人停在起点与门口之间）：连续 12 次搜索稳定给出
   `(-3.24, -1.00, -77°)`，score 0.918–0.929，margin 0.11–0.145；
   发布 `/initialpose` 后导航服务在 `(-3.227, -0.982, yaw -1.317)` 通过扫描
@@ -103,3 +103,36 @@
   `localization_state=global`、`localization_verified=true`。
 - 当前限制：多帧合并假设机器人基本静止；若行走中定位，需要按 `/odom_fused`
   把各帧补到同一机体坐标系后再合并；候选阈值应按现场/地图再复核。
+
+## 默认自动重定位修正（2026-12-19）
+
+现场复现：机器人实际停在起点 `(-4.66, 0.09, -88.5°)`，默认导航启动后
+RTAB-Map 从 `StartAtOrigin` 原点种子做雷达邻近匹配，错误定位到
+`(-0.42, -0.13, -88°)` 并 bootstrap；此时扫描验证得分约 0.75–0.79，但旧阈值
+0.45 过低，导航服务仍判 `localization_verified=true`、`ready=true`，导航卡片
+显示“导航就绪”，后续路线按错误位姿规划。
+
+修正：
+
+- `navigation.launch.py` 默认 `use_global_relocalization:=true`，每次启动导航
+  都用当前静止雷达扫描重新做整图多帧搜索。
+- `global_scan_localizer` 等待 `/rtabmap/info` 确认 RTAB-Map 数据库加载完成
+  后再发布 `/initialpose`，避免先验在 RTAB-Map 订阅就绪前丢失；等待上限
+  8 秒。
+- `map_odom_smoother` 把 `/initialpose`（机器人位姿）按当前 `/odom_fused`
+  换算成 `map -> odom` 目标；等待先验期间，即使 RTAB-Map 从旧种子发出
+  “已接受”匹配，只要估计不在目标 0.6 m / 15° 内就忽略；相同先验重复发布
+  不重启已完成的修正。
+- `nav_service` 的 `scan_match_min_score` 默认由 0.45 提高到 0.85；自动启动
+  的验证同样设置超时并返回 `localization_error`。
+
+现场验证（map_cli_03，起点静止）：
+
+- 连续两次全新启动导航栈：约 3 秒搜索得到 `(-4.66~-4.70, 0.09~0.13, -88.5°)`，
+  score 0.963–0.968、margin 0.16–0.18；RTAB-Map 接受先验后 5–6 秒
+  `localization_state=global`，导航服务得分 0.96–0.98，`robot_pose` 稳定在
+  `(-4.645, 0.088, -1.539)`，约 11 秒 `ready=true`；启动过程中不再出现错误
+  原点就绪。
+- 显式关闭全局定位复现错误原点：位姿 `(-0.42, -0.13, -88°)`，扫描得分
+  0.75–0.79，连续 26 秒 `ready=false`、`localization_verified=false`，
+  GUI 不再误报“导航就绪”。
