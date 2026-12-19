@@ -60,6 +60,8 @@ docs/voice-navigation.md
     语音导航启动顺序、指令、异常分支和联调清单
 docs/navigation-roadmap.md
     当前导航状态与后续任务规划
+docs/remaining-tasks-plan.md
+    当前最终版本后的 P0/P1/P2 完善计划与推进建议
 ```
 
 ## 环境依赖
