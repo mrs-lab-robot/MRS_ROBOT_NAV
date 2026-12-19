@@ -79,7 +79,9 @@ class NavigationService(Node):
         # Scan-to-map verification: the operator prior is only accepted after
         # the current laser scan has been checked against the loaded map.
         self.declare_parameter("require_scan_verification", True)
-        self.declare_parameter("scan_match_min_score", 0.85)
+        self.declare_parameter("scan_match_min_score", 0.70)
+        self.declare_parameter("scan_match_manual_min_score", 0.55)
+        self.declare_parameter("scan_match_min_clearance", 0.20)
         self.declare_parameter("scan_match_near_distance", 0.25)
         self.declare_parameter("scan_match_min_known_points", 20)
         self.declare_parameter("scan_match_timeout", 3.0)
@@ -90,6 +92,11 @@ class NavigationService(Node):
             self.get_parameter("require_scan_verification").value)
         self.scan_match_min_score = max(
             0.0, min(1.0, float(self.get_parameter("scan_match_min_score").value)))
+        self.scan_match_manual_min_score = max(
+            0.0, min(1.0, float(
+                self.get_parameter("scan_match_manual_min_score").value)))
+        self.scan_match_min_clearance = max(
+            0.0, float(self.get_parameter("scan_match_min_clearance").value))
         self.scan_match_near_distance = max(
             0.05, float(self.get_parameter("scan_match_near_distance").value))
         self.scan_match_min_known_points = max(
@@ -114,6 +121,7 @@ class NavigationService(Node):
         self._verification_prior_at = 0.0
         self._good_score_streak = 0
         self._bad_score_streak = 0
+        self._active_min_score = None
 
         map_qos = QoSProfile(depth=1)
         map_qos.reliability = ReliabilityPolicy.RELIABLE
@@ -223,6 +231,8 @@ class NavigationService(Node):
             points,
             near_distance=self.scan_match_near_distance,
             min_known_points=self.scan_match_min_known_points,
+            ray_origin=(float(translation.x), float(translation.y)),
+            min_clearance=self.scan_match_min_clearance,
         )
         with self.lock:
             self._scan_score = result.score
@@ -235,6 +245,8 @@ class NavigationService(Node):
                 "mismatch_points": result.mismatch_points,
                 "unknown_points": result.unknown_points,
                 "out_of_bounds_points": result.out_of_bounds_points,
+                "blocked_fraction": round(result.blocked_fraction, 3),
+                "clearance": round(result.clearance, 3),
             }
 
     def _evaluate_verification(self, state_ok: bool, now: float) -> None:
@@ -247,7 +259,12 @@ class NavigationService(Node):
         score_fresh = (
             score is not None and self._scan_score_at > 0.0
             and now - self._scan_score_at <= self.scan_match_timeout)
-        good = bool(score_fresh and score >= self.scan_match_min_score)
+        threshold = self.scan_match_min_score
+        if self._verification_prior is not None:
+            threshold = min(threshold, self.scan_match_manual_min_score)
+        elif self._verified and self._active_min_score is not None:
+            threshold = self._active_min_score
+        good = bool(score_fresh and score >= threshold)
         if state_ok and good:
             self._good_score_streak += 1
             self._bad_score_streak = 0
@@ -266,11 +283,13 @@ class NavigationService(Node):
                         f"Localization verified: score={score:.2f} "
                         f"{self._scan_score_detail}")
             self._verified = True
+            self._active_min_score = threshold
             self._verification_error = ""
             self._verification_deadline = None
             self._verification_prior = None
         elif self._verified and state_ok and self._bad_score_streak >= 3:
             self._verified = False
+            self._active_min_score = None
             self._verification_error = (
                 f"定位匹配质量下降（得分 {score:.2f}）" if score is not None
                 else "定位扫描匹配数据过期")
@@ -292,7 +311,7 @@ class NavigationService(Node):
             else:
                 reason = (
                     f"初始定位未通过扫描匹配验证（得分 {score:.2f}，"
-                    f"要求 ≥ {self.scan_match_min_score:.2f}）；"
+                    f"要求 ≥ {threshold:.2f}）；"
                     "请检查位姿、地图重影或雷达遮挡")
             self._verification_error = reason
             self._verification_deadline = None
@@ -541,6 +560,7 @@ class NavigationService(Node):
             self._verification_prior_at = now
             self._good_score_streak = 0
             self._bad_score_streak = 0
+            self._active_min_score = None
             self._scan_score = None
             self._scan_score_detail = ""
             self._scan_score_at = 0.0

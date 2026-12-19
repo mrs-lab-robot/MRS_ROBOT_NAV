@@ -48,6 +48,9 @@ class GlobalScanMatcher:
         score_sigma: float = 0.20,
         match_tolerance: float = 0.25,
         top_k: int = 5,
+        min_clearance: float = 0.20,
+        margin_position_gap: float = 1.5,
+        margin_yaw_gap_deg: float = 45.0,
     ) -> None:
         self.map_yaml = str(map_yaml)
         self.coarse_step = max(0.10, float(coarse_step))
@@ -56,6 +59,13 @@ class GlobalScanMatcher:
         self.score_sigma = max(0.05, float(score_sigma))
         self.match_tolerance = max(0.05, float(match_tolerance))
         self.top_k = max(1, int(top_k))
+        self.min_clearance = max(0.0, float(min_clearance))
+        self.margin_position_gap = max(0.1, float(margin_position_gap))
+        self.margin_yaw_gap_deg = max(1.0, float(margin_yaw_gap_deg))
+        self.visibility_fractions = np.array(
+            [0.20, 0.35, 0.50, 0.65, 0.78], dtype=np.float64)
+        self.visibility_start_margin = 0.30
+        self.visibility_end_margin = 0.45
 
         with open(self.map_yaml, "r", encoding="utf-8") as stream:
             config = yaml.safe_load(stream)
@@ -84,9 +94,11 @@ class GlobalScanMatcher:
         )
         self.distance_m = distance_pixels * self.resolution
         # Keep the robot centre away from mapped obstacles so coarse poses do
-        # not start inside a wall or behind a door frame.
-        clearance = cv2.erode(
-            self.free.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        # not start inside a wall, clutter or behind a door frame.  The old
+        # 5x5 erosion only guaranteed about 0.10 m because one map cell is
+        # 0.05 m, which allowed refinement to slide into dense clutter.
+        clearance = self.free & (
+            self.distance_m >= max(0.10, self.min_clearance))
         cell_step = max(1, int(round(self.coarse_step / self.resolution)))
         rows, cols = np.where(clearance)
         selected = (rows % cell_step == 0) & (cols % cell_step == 0)
@@ -177,6 +189,91 @@ class GlobalScanMatcher:
         # far points nor a loosely aligned wall can dominate the score.
         return 0.5 * likelihood.mean(axis=1) + 0.5 * hard_match.mean(axis=1)
 
+    def _clearance(self, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+        cols = np.floor((xs - self.origin_x) / self.resolution).astype(np.int32)
+        rows = (
+            self.height - 1
+            - np.floor((ys - self.origin_y) / self.resolution).astype(np.int32)
+        )
+        inside = (
+            (rows >= 0) & (rows < self.height)
+            & (cols >= 0) & (cols < self.width)
+        )
+        rr = np.clip(rows, 0, self.height - 1)
+        cc = np.clip(cols, 0, self.width - 1)
+        return np.where(inside, self.distance_m[rr, cc], 0.0)
+
+    def batch_combined_score(self, points: np.ndarray,
+                             xs: np.ndarray, ys: np.ndarray, yaw: float):
+        """Endpoint match penalized by rays crossing mapped obstacles.
+
+        The endpoint-only score is high in cluttered map regions: a scan can
+        land every return on some mapped clutter cell while its rays pass
+        through walls in between.  Sampling points along each ray before its
+        endpoint rejects those physically impossible poses, and a minimum
+        centre clearance keeps the robot out of mapped obstacles.
+        """
+        empty = np.zeros((0,), dtype=np.float64)
+        if len(points) == 0 or len(xs) == 0:
+            return empty, empty, empty, empty
+        base = self.batch_score(points, xs, ys, yaw)
+        clearance = self._clearance(xs, ys)
+        c, s = math.cos(yaw), math.sin(yaw)
+        lx = c * points[:, 0] - s * points[:, 1]
+        ly = s * points[:, 0] + c * points[:, 1]
+        radii = np.hypot(points[:, 0], points[:, 1])
+        fractions = self.visibility_fractions
+        fx = lx[:, None] * fractions[None, :]
+        fy = ly[:, None] * fractions[None, :]
+        d_range = radii[:, None] * fractions[None, :]
+        usable = (
+            (radii[:, None] - d_range >= self.visibility_end_margin)
+            & (d_range >= self.visibility_start_margin)
+        )
+        has_usable = usable.any(axis=1)
+        if not bool(has_usable.any()):
+            occ_fraction = np.zeros(len(xs), dtype=np.float64)
+        else:
+            wx = xs[:, None, None] + fx[None, :, :]
+            wy = ys[:, None, None] + fy[None, :, :]
+            cols = np.floor(
+                (wx - self.origin_x) / self.resolution).astype(np.int32)
+            rows = (
+                self.height - 1
+                - np.floor((wy - self.origin_y) / self.resolution).astype(np.int32)
+            )
+            inside = (
+                (rows >= 0) & (rows < self.height)
+                & (cols >= 0) & (cols < self.width)
+            )
+            rr = np.clip(rows, 0, self.height - 1)
+            cc = np.clip(cols, 0, self.width - 1)
+            blocked = (
+                self.occupied[rr, cc] & inside & usable[None, :, :]
+            ).any(axis=2)
+            occ_fraction = (
+                blocked[:, has_usable].sum(axis=1)
+                / float(int(has_usable.sum()))
+            )
+        combined = base * (1.0 - occ_fraction)
+        combined = np.where(clearance >= self.min_clearance, combined, 0.0)
+        return combined, base, occ_fraction, clearance
+
+    def score_pose(self, points: np.ndarray, x: float, y: float, yaw: float) -> dict:
+        combined, base, occ_fraction, clearance = self.batch_combined_score(
+            points, np.array([float(x)]), np.array([float(y)]), float(yaw))
+        if not len(combined):
+            return {
+                'score': 0.0, 'base_score': 0.0,
+                'blocked_fraction': 1.0, 'clearance': 0.0,
+            }
+        return {
+            'score': float(combined[0]),
+            'base_score': float(base[0]),
+            'blocked_fraction': float(occ_fraction[0]),
+            'clearance': float(clearance[0]),
+        }
+
     @staticmethod
     def _distinct(candidate: PoseCandidate, selected: list[PoseCandidate],
                   position_gap: float = 0.6, yaw_gap_deg: float = 25.0) -> bool:
@@ -200,11 +297,14 @@ class GlobalScanMatcher:
             scores = self.batch_score(points, self.candidate_x, self.candidate_y, yaw)
             if not len(scores):
                 continue
-            keep = min(15, len(scores))
+            keep = min(max(24, self.top_k * 4), len(scores))
             best_indices = np.argpartition(scores, -keep)[-keep:]
-            for index in best_indices:
+            combined, _, _, _ = self.batch_combined_score(
+                points, self.candidate_x[best_indices],
+                self.candidate_y[best_indices], float(yaw))
+            for position, index in enumerate(best_indices):
                 coarse.append(PoseCandidate(
-                    score=float(scores[index]),
+                    score=float(combined[position]),
                     x=float(self.candidate_x[index]),
                     y=float(self.candidate_y[index]),
                     yaw=float(yaw),
@@ -214,27 +314,28 @@ class GlobalScanMatcher:
         coarse.sort(key=lambda item: item.score, reverse=True)
         seeds: list[PoseCandidate] = []
         for candidate in coarse:
-            if self._distinct(candidate, seeds):
+            if self._distinct(candidate, seeds, 0.8, 25.0):
                 seeds.append(candidate)
-            if len(seeds) >= self.top_k:
+            if len(seeds) >= max(self.top_k, 8):
                 break
 
         refined: list[PoseCandidate] = []
         for seed in seeds:
             x0, y0, yaw0 = seed.x, seed.y, seed.yaw
-            best_score = seed.score
+            best = (seed.score, x0, y0, yaw0)
             for radius in (0.25, 0.08):
                 step = radius / 2.0
                 xs = np.arange(x0 - radius, x0 + radius + 1e-9, step)
                 ys = np.arange(y0 - radius, y0 + radius + 1e-9, step)
                 grid_x, grid_y = np.meshgrid(xs, ys)
                 grid_x, grid_y = grid_x.ravel(), grid_y.ravel()
-                local_best = (best_score, x0, y0, yaw0)
+                local_best = best
                 for delta_yaw in np.arange(
                         -math.radians(6.0), math.radians(6.0) + 1e-9,
                         math.radians(1.5)):
                     yaw = yaw0 + delta_yaw
-                    scores = self.batch_score(points, grid_x, grid_y, yaw)
+                    scores, _, _, _ = self.batch_combined_score(
+                        points, grid_x, grid_y, float(yaw))
                     index = int(np.argmax(scores))
                     if float(scores[index]) > local_best[0]:
                         local_best = (
@@ -243,13 +344,15 @@ class GlobalScanMatcher:
                             float(grid_y[index]),
                             float(yaw),
                         )
-                best_score, x0, y0, yaw0 = local_best
+                best = local_best
             refined.append(PoseCandidate(
-                score=best_score, x=x0, y=y0, yaw=yaw0))
+                score=best[0], x=best[1], y=best[2], yaw=best[3]))
         refined.sort(key=lambda item: item.score, reverse=True)
         best = refined[0]
         second = next(
-            (item for item in refined[1:] if self._distinct(item, [best])),
+            (item for item in refined[1:]
+             if self._distinct(item, [best], self.margin_position_gap,
+                               self.margin_yaw_gap_deg)),
             None,
         )
         margin = best.score - second.score if second is not None else best.score

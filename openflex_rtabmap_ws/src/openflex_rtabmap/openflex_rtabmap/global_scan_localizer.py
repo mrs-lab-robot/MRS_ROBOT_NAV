@@ -14,18 +14,21 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 import threading
 import time
 
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from nav_msgs.msg import Odometry
+import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rtabmap_msgs.msg import Info
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import String
 
+from .cloud_pose_refiner import CloudPoseRefiner
 from .scan_global_matcher import GlobalScanMatcher
 
 
@@ -44,6 +47,30 @@ def _odom_pose(message: Odometry):
     return (float(pose.position.x), float(pose.position.y), float(yaw))
 
 
+def _pointcloud_xyz(message: PointCloud2):
+    """Return an (N, 3) float32 array from a base_link PointCloud2."""
+    if message.is_bigendian or message.point_step < 12:
+        return None
+    fields = {field.name: field for field in message.fields}
+    if not all(name in fields for name in ('x', 'y', 'z')):
+        return None
+    # PointField.FLOAT32 == 7
+    if any(fields[name].datatype != 7 for name in ('x', 'y', 'z')):
+        return None
+    count = int(message.width) * int(message.height)
+    stride = int(message.point_step)
+    if count <= 0 or len(message.data) < count * stride:
+        return None
+    raw = np.frombuffer(bytes(message.data), dtype=np.uint8,
+                        count=count * stride).reshape(count, stride)
+    points = np.empty((count, 3), dtype=np.float32)
+    for column, name in enumerate(('x', 'y', 'z')):
+        offset = int(fields[name].offset)
+        points[:, column] = (
+            raw[:, offset:offset + 4].copy().view('<f4').reshape(-1))
+    return points
+
+
 class GlobalScanLocalizer(Node):
     def __init__(self):
         super().__init__('global_scan_localizer')
@@ -56,7 +83,8 @@ class GlobalScanLocalizer(Node):
             'status_topic': '/rtabmap/global_scan_localization',
             'candidates_topic': '/rtabmap/global_scan_localization_candidates',
             'search_interval': 1.0,
-            'min_score': 0.85,
+            # Combined 2-D score = endpoint match * ray visibility factor.
+            'min_score': 0.50,
             'min_margin': 0.06,
             'frame_count': 3,
             'max_scan_points': 180,
@@ -64,7 +92,18 @@ class GlobalScanLocalizer(Node):
             'yaw_step_deg': 10.0,
             'score_sigma': 0.20,
             'match_tolerance': 0.25,
-            'top_k': 5,
+            'top_k': 8,
+            'min_clearance': 0.20,
+            # Optional 3-D map cloud reranking/refinement of 2-D candidates.
+            'use_cloud_refinement': True,
+            'map_cloud': '',
+            'cloud_topic': '/rtabmap/scan_cloud',
+            'cloud_tolerance': 0.25,
+            'cloud_max_points': 300,
+            'cloud_refine_candidates': 2,
+            'cloud_candidate_min_score': 0.30,
+            'min_cloud_score': 0.85,
+            'cloud_wait_timeout': 6.0,
             'max_scan_span': 1.0,
             'require_stationary': True,
             'max_stationary_translation': 0.15,
@@ -112,11 +151,43 @@ class GlobalScanLocalizer(Node):
             score_sigma=float(self.params['score_sigma']),
             match_tolerance=float(self.params['match_tolerance']),
             top_k=int(self.params['top_k']),
+            min_clearance=float(self.params['min_clearance']),
         )
+        self.use_cloud_refinement = bool(self.params['use_cloud_refinement'])
+        self.min_cloud_score = float(self.params['min_cloud_score'])
+        self.cloud_refine_candidates = max(
+            1, int(self.params['cloud_refine_candidates']))
+        self.cloud_candidate_min_score = float(
+            self.params['cloud_candidate_min_score'])
+        self.cloud_wait_timeout = max(0.0, float(self.params['cloud_wait_timeout']))
+        cloud_path = str(self.params['map_cloud']).strip()
+        if not cloud_path:
+            map_path = Path(self.map_yaml)
+            cloud_path = str(map_path.with_name(
+                map_path.stem + '_lidar_cloud.ply'))
+        self.refiner = None
+        if self.use_cloud_refinement:
+            self.refiner = CloudPoseRefiner(
+                cloud_path,
+                tolerance=float(self.params['cloud_tolerance']),
+                max_cloud_points=int(self.params['cloud_max_points']),
+            )
+            if self.refiner.available:
+                self.get_logger().info(
+                    '3-D cloud refinement enabled: %s (%d map points)' % (
+                        cloud_path, len(self.refiner.map_points)))
+            else:
+                self.get_logger().warning(
+                    '3-D cloud refinement unavailable (%s); using 2-D only' %
+                    cloud_path)
         self.lock = threading.Lock()
         self.scans: list[dict] = []
         self.latest_odom = None
         self.odom_samples: list[tuple[float, tuple[float, float, float]]] = []
+        self.cloud_points = None
+        self.cloud_at = 0.0
+        self.cloud_warned_frame = False
+        self.started_at = time.monotonic()
         self.running = False
         self.initialized = False
         self.last_search = 0.0
@@ -135,6 +206,9 @@ class GlobalScanLocalizer(Node):
             LaserScan, self.scan_topic, self.on_scan, qos_profile_sensor_data)
         self.create_subscription(
             Odometry, self.odom_topic, self.on_odom, qos_profile_sensor_data)
+        self.create_subscription(
+            PointCloud2, str(self.params['cloud_topic']), self.on_cloud,
+            qos_profile_sensor_data)
         self.create_subscription(
             Info, str(self.params['rtabmap_info_topic']),
             self.on_rtabmap_info, 2)
@@ -173,6 +247,26 @@ class GlobalScanLocalizer(Node):
             if len(self.scans) > self.frame_count:
                 self.scans = self.scans[-self.frame_count:]
 
+    def on_cloud(self, message: PointCloud2) -> None:
+        if self.refiner is None or not self.refiner.available:
+            return
+        frame = str(message.header.frame_id).lstrip('/')
+        if frame != 'base_link':
+            if not self.cloud_warned_frame:
+                self.cloud_warned_frame = True
+                self.get_logger().warning(
+                    'Ignoring 3-D cloud in frame %s (need base_link)' % frame)
+            return
+        xyz = _pointcloud_xyz(message)
+        if xyz is None or len(xyz) == 0:
+            return
+        points = self.refiner.prepare_live_cloud(xyz)
+        if len(points) == 0:
+            return
+        with self.lock:
+            self.cloud_points = points
+            self.cloud_at = time.monotonic()
+
     def on_rtabmap_info(self, _message: Info) -> None:
         if not self.rtabmap_seen:
             self.rtabmap_seen = True
@@ -207,8 +301,18 @@ class GlobalScanLocalizer(Node):
             if len(self.scans) < self.frame_count:
                 return
             frames = list(self.scans[-self.frame_count:])
+            cloud = self.cloud_points
+            cloud_at = self.cloud_at
         if now - frames[-1]['received'] > 1.5:
             return
+        if self.refiner is not None and self.refiner.available:
+            cloud_fresh = cloud is not None and now - cloud_at <= 1.5
+            if not cloud_fresh and now - self.started_at < self.cloud_wait_timeout:
+                return
+            if not cloud_fresh:
+                cloud = None
+        else:
+            cloud = None
         if frames[-1]['stamp'] - frames[0]['stamp'] > self.max_scan_span:
             return
         if not self._stationary_ok(frames):
@@ -217,9 +321,9 @@ class GlobalScanLocalizer(Node):
         self.last_search = now
         self.running = True
         threading.Thread(
-            target=self._search_worker, args=(frames,), daemon=True).start()
+            target=self._search_worker, args=(frames, cloud), daemon=True).start()
 
-    def _search_worker(self, frames: list[dict]) -> None:
+    def _search_worker(self, frames: list[dict], cloud) -> None:
         try:
             points = self.matcher.combine_scan_frames(frames)
             candidates, margin = self.matcher.search(points)
@@ -227,8 +331,13 @@ class GlobalScanLocalizer(Node):
                 'points': int(len(points)),
                 'frames': len(frames),
                 'margin': round(float(margin), 4),
+                'cloud_used': False,
                 'candidates': [candidate.as_dict() for candidate in candidates],
             }
+            if (self.refiner is not None and self.refiner.available
+                    and cloud is not None and len(cloud) > 0
+                    and candidates):
+                payload = self._refine_with_cloud(payload, points, cloud)
             with self.lock:
                 self.pending = payload
         except Exception as exc:  # noqa: BLE001
@@ -238,10 +347,110 @@ class GlobalScanLocalizer(Node):
         finally:
             self.running = False
 
+    def _refine_with_cloud(self, payload: dict, points, cloud) -> dict:
+        entries = []
+        for candidate in payload['candidates']:
+            x, y, yaw = candidate['x'], candidate['y'], candidate['yaw']
+            cloud_score, cloud_median = self.refiner.score(cloud, x, y, yaw)
+            score_2d = self.matcher.score_pose(points, x, y, yaw)
+            entry = dict(candidate)
+            entry.update({
+                'score': round(float(cloud_score), 4),
+                'cloud_score': round(float(cloud_score), 4),
+                'cloud_median': round(float(cloud_median), 4),
+                'score_2d': round(float(score_2d['score']), 4),
+                'base_score_2d': round(float(score_2d['base_score']), 4),
+                'blocked_fraction': round(
+                    float(score_2d['blocked_fraction']), 4),
+                'clearance': round(float(score_2d['clearance']), 3),
+                'refined': False,
+            })
+            entries.append(entry)
+        eligible = [
+            entry for entry in entries
+            if float(entry['score_2d']) >= self.cloud_candidate_min_score
+        ]
+        if not eligible:
+            payload['cloud_used'] = False
+            return payload
+        seeds = []
+        for entry in sorted(
+                eligible, key=lambda item: item['cloud_score'], reverse=True):
+            if all(
+                math.hypot(entry['x'] - other['x'],
+                           entry['y'] - other['y']) > 0.8
+                or abs(math.atan2(
+                    math.sin(entry['yaw'] - other['yaw']),
+                    math.cos(entry['yaw'] - other['yaw']))) > math.radians(25.0)
+                for other in seeds
+            ):
+                seeds.append(entry)
+            if len(seeds) >= self.cloud_refine_candidates:
+                break
+        refined = []
+        for seed in seeds:
+            cloud_score, cloud_median, x, y, yaw = self.refiner.refine(
+                cloud, seed['x'], seed['y'], seed['yaw'])
+            score_2d = self.matcher.score_pose(points, x, y, yaw)
+            refined.append({
+                'x': round(float(x), 3),
+                'y': round(float(y), 3),
+                'yaw': round(float(yaw), 4),
+                'score': round(float(cloud_score), 4),
+                'cloud_score': round(float(cloud_score), 4),
+                'cloud_median': round(float(cloud_median), 4),
+                'score_2d': round(float(score_2d['score']), 4),
+                'base_score_2d': round(float(score_2d['base_score']), 4),
+                'blocked_fraction': round(
+                    float(score_2d['blocked_fraction']), 4),
+                'clearance': round(float(score_2d['clearance']), 3),
+                'refined': True,
+                'margin': 0.0,
+            })
+        # Merge refined and raw candidates, removing near duplicates, keeping
+        # the pose with the largest 3-D inlier fraction.
+        merged = []
+        for entry in sorted(
+                refined + entries,
+                key=lambda item: item['cloud_score'], reverse=True):
+            duplicate = False
+            for kept in merged:
+                position_gap = math.hypot(
+                    entry['x'] - kept['x'], entry['y'] - kept['y'])
+                yaw_gap = abs(math.atan2(
+                    math.sin(entry['yaw'] - kept['yaw']),
+                    math.cos(entry['yaw'] - kept['yaw'])))
+                if position_gap <= 0.5 and yaw_gap <= math.radians(20.0):
+                    duplicate = True
+                    break
+            if not duplicate:
+                merged.append(entry)
+        best = merged[0]
+        distant = [
+            entry for entry in merged[1:]
+            if math.hypot(entry['x'] - best['x'], entry['y'] - best['y']) > 1.5
+            or abs(math.atan2(
+                math.sin(entry['yaw'] - best['yaw']),
+                math.cos(entry['yaw'] - best['yaw']))) > math.radians(45.0)
+        ]
+        margin = float(best['cloud_score']) - (
+            max(float(entry['cloud_score']) for entry in distant)
+            if distant else 0.0)
+        best['margin'] = round(margin, 4)
+        for entry in merged[1:]:
+            entry['margin'] = 0.0
+        payload.update({
+            'cloud_used': True,
+            'margin': round(margin, 4),
+            'candidates': merged[:6],
+        })
+        return payload
+
     def _handle_result(self, payload: dict) -> None:
         self.search_count += 1
         candidates = payload.get('candidates') or []
         margin = float(payload.get('margin', 0.0))
+        cloud_used = bool(payload.get('cloud_used'))
         if not candidates:
             self.status_publisher.publish(String(data='no_candidate'))
             return
@@ -250,25 +459,45 @@ class GlobalScanLocalizer(Node):
             data=json.dumps(payload, ensure_ascii=False)))
         self.get_logger().info(
             'global scan #%d points=%d frames=%d best=(%.2f, %.2f, %.1f deg) '
-            'score=%.3f margin=%.3f' % (
+            'score=%.3f score_2d=%.3f cloud=%s margin=%.3f' % (
                 self.search_count, payload.get('points', 0),
                 payload.get('frames', 0), best['x'], best['y'],
-                math.degrees(best['yaw']), best['score'], margin))
+                math.degrees(best['yaw']), best['score'],
+                best.get('score_2d', best['score']),
+                best.get('cloud_score', '-'), margin))
         for index, candidate in enumerate(candidates[:3], 1):
             self.get_logger().info(
-                '  candidate %d: (%.2f, %.2f, %.1f deg) score=%.3f' % (
+                '  candidate %d: (%.2f, %.2f, %.1f deg) score=%.3f '
+                'score_2d=%.3f cloud=%s refined=%s' % (
                     index, candidate['x'], candidate['y'],
-                    math.degrees(candidate['yaw']), candidate['score']))
-        accepted = (
-            float(best['score']) >= self.min_score
-            and margin >= self.min_margin
-        )
+                    math.degrees(candidate['yaw']), candidate['score'],
+                    candidate.get('score_2d', candidate['score']),
+                    candidate.get('cloud_score', '-'),
+                    candidate.get('refined', False)))
+        if cloud_used:
+            accepted = (
+                float(best['cloud_score']) >= self.min_cloud_score
+                and float(best['score_2d']) >= self.min_score
+                and margin >= self.min_margin
+            )
+            reason = (
+                'cloud score %.3f (need %.2f), 2-D score %.3f (need %.2f), '
+                'margin %.3f (need %.2f)' % (
+                    best['cloud_score'], self.min_cloud_score,
+                    best['score_2d'], self.min_score,
+                    margin, self.min_margin))
+        else:
+            accepted = (
+                float(best['score']) >= self.min_score
+                and margin >= self.min_margin
+            )
+            reason = (
+                '2-D score %.3f (need %.2f), margin %.3f (need %.2f)' % (
+                    best['score'], self.min_score, margin, self.min_margin))
         if not accepted:
             self.status_publisher.publish(String(data='rejected'))
             self.get_logger().warning(
-                'global scan candidate rejected: score %.3f (need %.2f), '
-                'margin %.3f (need %.2f)' % (
-                    best['score'], self.min_score, margin, self.min_margin))
+                'global scan candidate rejected: %s' % reason)
             return
         if self.dry_run or not self.publish_initial_pose:
             self.get_logger().info(
@@ -307,9 +536,11 @@ class GlobalScanLocalizer(Node):
         self.initialized = True
         self.get_logger().info(
             'published global scan prior to %s: x=%.3f y=%.3f yaw=%.3f '
-            'score=%.3f margin=%.3f' % (
+            'score=%.3f score_2d=%.3f cloud=%s margin=%.3f' % (
                 str(self.params['publish_topic']), best['x'], best['y'],
-                best['yaw'], best['score'], margin))
+                best['yaw'], best['score'],
+                best.get('score_2d', best['score']),
+                best.get('cloud_score', '-'), margin))
 
 
 def main():

@@ -25,6 +25,8 @@ class ScanMatchResult:
     total_points: int
     valid: bool
     detail: str = ""
+    blocked_fraction: float = 0.0
+    clearance: float = float('inf')
 
 
 class OccupancyMap:
@@ -87,7 +89,10 @@ class OccupancyMap:
         return row * self.width + col
 
     def match(self, points, near_distance: float = 0.25,
-              min_known_points: int = 20) -> ScanMatchResult:
+              min_known_points: int = 20, ray_origin=None,
+              min_clearance: float = 0.0,
+              visibility_fractions=(0.20, 0.35, 0.50, 0.65, 0.78)
+              ) -> ScanMatchResult:
         total = 0
         known = 0
         matched = 0
@@ -115,7 +120,51 @@ class OccupancyMap:
             return ScanMatchResult(
                 0.0, known, matched, mismatch, unknown, outside, total, False,
                 f"已知区域扫描点不足（{known} < {min_known_points}）")
-        score = matched / float(known)
+        endpoint_score = matched / float(known)
+        blocked_fraction = 0.0
+        clearance = float('inf')
+        if ray_origin is not None:
+            origin_x, origin_y = float(ray_origin[0]), float(ray_origin[1])
+            origin_index = self.pixel_index(origin_x, origin_y)
+            if (origin_index is not None
+                    and not self.unknown[origin_index]):
+                clearance = self.distance[origin_index]
+            else:
+                clearance = 0.0
+            blocked = 0
+            usable = 0
+            for x, y in points:
+                dx, dy = x - origin_x, y - origin_y
+                distance = math.hypot(dx, dy)
+                if distance < 0.30:
+                    continue
+                point_usable = False
+                point_blocked = False
+                for fraction in visibility_fractions:
+                    sample_distance = distance * fraction
+                    if (distance - sample_distance < 0.45
+                            or sample_distance < 0.30):
+                        continue
+                    index = self.pixel_index(
+                        origin_x + dx * fraction, origin_y + dy * fraction)
+                    if index is None or self.unknown[index]:
+                        continue
+                    point_usable = True
+                    if self.occupied[index]:
+                        point_blocked = True
+                if point_usable:
+                    usable += 1
+                    if point_blocked:
+                        blocked += 1
+            blocked_fraction = blocked / float(max(1, usable))
+        visibility = max(0.0, 1.0 - blocked_fraction)
+        score = endpoint_score * visibility
+        if ray_origin is not None and clearance < min_clearance:
+            score = 0.0
+        detail = (
+            f"扫描匹配 {matched}/{known} = {score:.2f}"
+            f"（端点 {endpoint_score:.2f}，遮挡 {blocked_fraction:.2f}，"
+            f"净空 {clearance:.2f} m）")
         return ScanMatchResult(
             score=score,
             known_points=known,
@@ -125,7 +174,9 @@ class OccupancyMap:
             out_of_bounds_points=outside,
             total_points=total,
             valid=True,
-            detail=f"扫描匹配 {matched}/{known} = {score:.2f}",
+            detail=detail,
+            blocked_fraction=blocked_fraction,
+            clearance=clearance,
         )
 
 

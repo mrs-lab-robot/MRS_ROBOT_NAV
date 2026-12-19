@@ -36,8 +36,14 @@ def generate_launch_description():
             "require_scan_verification", default_value="true",
             description="Verify operator initial pose against scan and map"),
         DeclareLaunchArgument(
-            "scan_match_min_score", default_value="0.85",
+            "scan_match_min_clearance", default_value="0.20",
+            description="Minimum distance from robot centre to mapped obstacles."),
+        DeclareLaunchArgument(
+            "scan_match_min_score", default_value="0.70",
             description="Minimum scan-to-map match ratio for localization"),
+        DeclareLaunchArgument(
+            "scan_match_manual_min_score", default_value="0.55",
+            description="Lower verification threshold for an operator /relocalize prior."),
         DeclareLaunchArgument(
             "relocalize_verify_timeout", default_value="20.0",
             description="Seconds to wait for localization verification"),
@@ -55,6 +61,10 @@ def generate_launch_description():
                     LaunchConfiguration("require_scan_verification"), value_type=bool),
                 "scan_match_min_score": ParameterValue(
                     LaunchConfiguration("scan_match_min_score"), value_type=float),
+                "scan_match_manual_min_score": ParameterValue(
+                    LaunchConfiguration("scan_match_manual_min_score"), value_type=float),
+                "scan_match_min_clearance": ParameterValue(
+                    LaunchConfiguration("scan_match_min_clearance"), value_type=float),
                 "relocalize_verify_timeout": ParameterValue(
                     LaunchConfiguration("relocalize_verify_timeout"), value_type=float),
             }],
